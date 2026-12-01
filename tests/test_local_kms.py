@@ -21,7 +21,11 @@ import boto3
 import jwt
 import pytest
 from botocore.config import Config
-from botocore.exceptions import EndpointConnectionError, NoCredentialsError
+from botocore.exceptions import (
+    ClientError,
+    EndpointConnectionError,
+    NoCredentialsError,
+)
 from cryptography.hazmat.primitives.serialization import load_der_public_key
 
 from pyjwt_aws_kms import KMSKey, register_algorithms
@@ -32,6 +36,11 @@ REAL_KMS = os.environ.get("REAL_KMS", "").lower() in ("1", "true", "yes")
 ENDPOINT = os.environ.get("LOCAL_KMS_ENDPOINT", "http://localhost:8080")
 REGION = (
     os.environ.get("AWS_REGION") or os.environ.get("AWS_DEFAULT_REGION") or "eu-west-2"
+)
+
+real_kms_only = pytest.mark.skipif(
+    not REAL_KMS,
+    reason="Local KMS 4.0.0-rc.2 does not enforce the curve for ECDSA algorithms",
 )
 
 # JWT alg -> seeded alias
@@ -107,6 +116,37 @@ def test_eddsa_oversize_payload_rejected(client):
     key = KMSKey(CASES["EdDSA"], client)
     with pytest.raises(ValueError, match="at most 4096"):
         jwt.encode({"blob": "x" * 10_000}, key, algorithm="EdDSA")
+
+
+@pytest.mark.parametrize(
+    ("alg", "key_alg"),
+    [("ES256", "ES256K"), ("ES256K", "ES256")],
+)
+def test_es256_and_es256k_mix_up_rejected_before_signing(client, alg, key_alg):
+    key = KMSKey(CASES[key_alg], client)
+    with pytest.raises(jwt.InvalidKeyError):
+        jwt.encode({"sub": "x"}, key, algorithm=alg)
+
+
+@pytest.mark.parametrize(
+    ("alg", "key_alg"),
+    [
+        pytest.param("ES256", "ES384", marks=real_kms_only),
+        pytest.param("ES256", "ES512", marks=real_kms_only),
+        pytest.param("ES256K", "ES512", marks=real_kms_only),
+        pytest.param("ES384", "ES256", marks=real_kms_only),
+        pytest.param("ES384", "ES256K", marks=real_kms_only),
+        pytest.param("ES512", "ES256", marks=real_kms_only),
+        ("RS256", "ES256"),
+        ("PS256", "ES256"),
+        ("EdDSA", "RS256"),
+    ],
+)
+def test_other_mismatches_are_rejected_by_kms(client, alg, key_alg):
+    """With the curve check off, KMS itself must refuse to sign."""
+    key = KMSKey(CASES[key_alg], client, check_curve_on_sign=False)
+    with pytest.raises(ClientError):
+        jwt.encode({"sub": "x"}, key, algorithm=alg)
 
 
 def test_tampered_token_rejected(client):

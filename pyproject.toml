@@ -1,6 +1,6 @@
 [project]
 name = "pyjwt-aws-kms"
-version = "0.1.0"
+version = "0.2.0"
 description = "Sign JWTs with PyJWT using asymmetric keys held in AWS KMS"
 readme = "README.md"
 license = "MIT"
@@ -11,7 +11,7 @@ authors = [
 requires-python = ">=3.12"
 dependencies = [
     "boto3>=1.44.6",
-    "pyjwt[crypto]>=2.8",
+    "pyjwt[crypto]>=2.15.1",
 ]
 
 [project.urls]

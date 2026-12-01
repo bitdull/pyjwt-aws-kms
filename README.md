@@ -17,7 +17,7 @@ token = jwt.encode(
 claims = jwt.decode(token, key, algorithms=["ES256"])
 ```
 
-- Requires Python 3.12+ and PyJWT 2.8+ (with the `cryptography` extra, which is installed for you).
+- Requires Python 3.12+ and PyJWT 2.15.1+ (with the `cryptography` extra, which is installed for you).
 - Signing calls KMS. Verification does not: it uses the key's public half, fetched once and cached.
 - Asymmetric algorithms only. HMAC (HS256/384/512) is not supported yet.
 
@@ -70,6 +70,10 @@ key = KMSKey("alias/my-signing-key", client)
 Reuse one `KMSKey` per KMS key rather than creating one per request, so the cached public key is
 reused.
 
+> **Signing with `ES256` or `ES256K`** needs `kms:GetPublicKey` as well as `kms:Sign`, unless you
+> opt out with `KMSKey(..., check_curve_on_sign=False)`. See
+> [Signing with ES256 and ES256K](#signing-with-es256-and-es256k).
+
 ### 3. Sign and verify
 
 Use the key as the `key` argument of `jwt.encode` and `jwt.decode`, with an `algorithm` that
@@ -115,12 +119,32 @@ The JWT `algorithm` must match the KMS key's key spec:
 | `ES256K`                | `ECC_SECG_P256K1`                           | `ECDSA_SHA_256`                          |
 | `EdDSA`                 | `ECC_NIST_EDWARDS25519`                     | `ED25519_SHA_512`                        |
 
-The KMS key's usage must be `SIGN_VERIFY`. Using an algorithm that doesn't match the key (for
-example `ES256` with an RSA key) makes KMS reject the request and boto3 raises its usual
-`ClientError`.
+The KMS key's usage must be `SIGN_VERIFY`. Signing with an algorithm that doesn't match the key (for
+example `RS256` with an EC key) makes KMS reject the request, and boto3 raises its usual
+`ClientError`. `ES256` and `ES256K` are checked before KMS is called, as described next.
 
-Not supported: HMAC (`HS*`), RSA-OAEP / encryption keys, ML-DSA, and JWK import/export through
-PyJWT (`PyJWK`) for KMS keys.
+### Signing with ES256 and ES256K
+
+`ES256` and `ES256K` use the same KMS signing algorithm (`ECDSA_SHA_256`), so KMS can't tell them
+apart. Given an `ECC_SECG_P256K1` key and `ES256` (or an `ECC_NIST_P256` key and `ES256K`), it would
+sign without complaint, producing a token that correct verifiers reject.
+
+To prevent that, the library checks the key's curve before signing with either algorithm, and raises
+`jwt.InvalidKeyError` if it doesn't match. This needs **`kms:GetPublicKey` as well as `kms:Sign`**.
+The public key is fetched once per `KMSKey`, then cached.
+
+If you're sure the key matches the algorithm, you can opt out and sign with only `kms:Sign`:
+
+```python
+key = KMSKey("alias/my-signing-key", check_curve_on_sign=False)
+```
+
+Opting out only affects signing. Verification always checks the key type and curve. The setting has
+no effect on other algorithms, which never fetch the public key to sign.
+
+Not supported: HMAC (`HS*`), RSA-OAEP / encryption keys, ML-DSA, and JWK export of a `KMSKey`
+itself (export `key.public_key()` instead). JWK import/export of ordinary keys through the
+registered algorithms keeps working.
 
 ## Permissions
 
@@ -128,7 +152,9 @@ The IAM principal needs, on the KMS key:
 
 | To do this | Permission |
 |------------|------------|
-| Sign (`jwt.encode`) | `kms:Sign` |
+| Sign (`jwt.encode`) with `ES256` or `ES256K` | `kms:Sign` and `kms:GetPublicKey` (called once per `KMSKey`, then cached) |
+| Sign with `ES256` or `ES256K`, using `check_curve_on_sign=False` | `kms:Sign` |
+| Sign with any other algorithm | `kms:Sign` |
 | Verify with the `KMSKey` (`jwt.decode`) | `kms:GetPublicKey` (called once per `KMSKey`, then cached) |
 
 Example policy statement:
@@ -141,7 +167,8 @@ Example policy statement:
 }
 ```
 
-A service that only issues tokens needs just `kms:Sign`. One that only verifies needs just
+A service that only issues tokens needs just `kms:Sign`, unless it uses `ES256` or `ES256K` without
+[opting out of the curve check](#signing-with-es256-and-es256k). One that only verifies needs just
 `kms:GetPublicKey`, or no AWS access at all if you hand it the public key.
 
 IAM resource ARNs refer to the key, not its alias, so use the key ARN in policies even if your
@@ -177,7 +204,9 @@ register_algorithms(jws)
 jws.encode(b'{"sub":"x"}', key, algorithm="ES256")
 ```
 
-Calling `register_algorithms()` more than once is safe.
+Calling `register_algorithms()` more than once is safe, as is calling it while other threads are
+encoding or decoding. On a `PyJWS(algorithms=[...])` instance, only the enabled algorithms are
+wrapped.
 
 ## Local development against Local KMS
 

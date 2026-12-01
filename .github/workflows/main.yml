@@ -5,10 +5,14 @@ name: Test
 
 on:
   push:
-    branches: [ "*" ]
+    branches: [ "**" ]
     tags: ["v*.*.*"]
   pull_request:
     branches: [ "main" ]
+
+# Least privilege by default; jobs that need more ask for it.
+permissions:
+  contents: read
 
 jobs:
   test:
@@ -29,9 +33,10 @@ jobs:
       with:
         python-version: ${{ matrix.python-version }}
         enable-cache: true
+        cache-dependency-glob: pyproject.toml
 
     - name: Install dependencies
-      run: uv sync --locked
+      run: uv sync
 
     - name: Lint and type check
       if: ${{ matrix.os == 'ubuntu-latest' && matrix.python-version == '3.15' }}
@@ -51,6 +56,27 @@ jobs:
         COVERAGE=$(jq -r '.totals.percent_covered | floor' coverage.json)
         echo "Coverage is: ${COVERAGE}%"
         echo "coverage=$COVERAGE" >> "$GITHUB_OUTPUT"
+
+  # Unit tests against the oldest versions pyproject.toml allows, so the lower bounds stay honest.
+  lowest-deps:
+    runs-on: ubuntu-latest
+    env:
+      # Set for the whole job: a plain `uv run` would re-sync to the newest versions.
+      UV_RESOLUTION: lowest-direct
+
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Install uv and Python
+      uses: astral-sh/setup-uv@v6
+      with:
+        python-version: "3.12"
+
+    - name: Install lowest direct dependencies
+      run: uv sync
+
+    - name: Test with pytest
+      run: uv run pytest -m "not integration" -vv
 
   # Container services only run on Linux, so the functional tests get their own job.
   functional:
@@ -72,9 +98,10 @@ jobs:
       with:
         python-version: "3.15"
         enable-cache: true
+        cache-dependency-glob: pyproject.toml
 
     - name: Install dependencies
-      run: uv sync --locked
+      run: uv sync
 
     - name: Wait for Local KMS
       run: |
@@ -90,7 +117,7 @@ jobs:
 
   publish:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [test, functional]
+    needs: [test, lowest-deps, functional]
     runs-on: ubuntu-latest
 
     steps:
@@ -127,7 +154,12 @@ jobs:
         if: ${{ github.repository == 'nsmithuk/pyjwt-aws-kms' }}
         env:
           UV_PUBLISH_TOKEN: ${{ secrets.PYPI_API_TOKEN }}
-        run: uv publish
+        run: |
+          if [ -z "$UV_PUBLISH_TOKEN" ]; then
+            echo "❌ The PYPI_API_TOKEN secret is not set"
+            exit 1
+          fi
+          uv publish --trusted-publishing never
 
       - name: Create coverage badge
         # Prevent forks from blindly trying this. Skipped until a gist is configured.

@@ -20,10 +20,21 @@ class KMSKey:
     :param key_id: A key ID, key ARN, alias name or alias ARN.
     :param client: A boto3 KMS client. If omitted, one is created on first use
         with boto3's default configuration.
+    :param check_curve_on_sign: Check the key's curve before signing with ES256 or
+        ES256K, which KMS cannot tell apart. Needs ``kms:GetPublicKey`` (called once,
+        then cached). Set to ``False`` to sign with only ``kms:Sign``, if you are sure
+        the key matches the algorithm. Verification always checks the key.
     """
 
-    def __init__(self, key_id: str, client: KMSClient | None = None) -> None:
+    def __init__(
+        self,
+        key_id: str,
+        client: KMSClient | None = None,
+        *,
+        check_curve_on_sign: bool = True,
+    ) -> None:
         self.key_id = key_id
+        self.check_curve_on_sign = check_curve_on_sign
         self._client = client
         self._public_key: PublicKeyTypes | None = None
 

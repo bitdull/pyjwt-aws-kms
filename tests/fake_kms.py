@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from botocore.exceptions import ClientError
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, ed25519, padding, rsa
 from cryptography.hazmat.primitives.asymmetric.utils import Prehashed
@@ -16,11 +17,29 @@ from cryptography.hazmat.primitives.asymmetric.utils import Prehashed
 _HASHES = {"256": hashes.SHA256, "384": hashes.SHA384, "512": hashes.SHA512}
 _MAX_RAW_BYTES = 4096
 
+# Note that ECDSA_SHA_256 is valid for two different curves.
+_ECDSA_CURVES: dict[str, tuple[type[ec.EllipticCurve], ...]] = {
+    "ECDSA_SHA_256": (ec.SECP256R1, ec.SECP256K1),
+    "ECDSA_SHA_384": (ec.SECP384R1,),
+    "ECDSA_SHA_512": (ec.SECP521R1,),
+}
+
+
+def _key_accepts(key: Any, signing_algorithm: str) -> bool:
+    if isinstance(key, rsa.RSAPrivateKey):
+        return signing_algorithm.startswith("RSASSA_")
+    if isinstance(key, ec.EllipticCurvePrivateKey):
+        return isinstance(key.curve, _ECDSA_CURVES.get(signing_algorithm, ()))
+    if isinstance(key, ed25519.Ed25519PrivateKey):
+        return signing_algorithm == "ED25519_SHA_512"
+    return False
+
 
 class FakeKMS:
     def __init__(self) -> None:
         self._keys: dict[str, Any] = {}
         self.sign_calls: list[dict[str, Any]] = []
+        self.get_public_key_calls = 0
 
     def add_key(self, private_key: Any) -> str:
         key_id = f"key-{len(self._keys)}"
@@ -28,6 +47,7 @@ class FakeKMS:
         return key_id
 
     def get_public_key(self, KeyId: str) -> dict[str, bytes]:
+        self.get_public_key_calls += 1
         der = (
             self._keys[KeyId]
             .public_key()
@@ -45,6 +65,16 @@ class FakeKMS:
             {"Message": Message, "MessageType": MessageType, "Alg": SigningAlgorithm}
         )
         key = self._keys[KeyId]
+        if not _key_accepts(key, SigningAlgorithm):
+            raise ClientError(
+                {
+                    "Error": {
+                        "Code": "InvalidKeyUsageException",
+                        "Message": f"{SigningAlgorithm} does not match the key spec",
+                    }
+                },
+                "Sign",
+            )
 
         if SigningAlgorithm == "ED25519_SHA_512":
             assert isinstance(key, ed25519.Ed25519PrivateKey)
