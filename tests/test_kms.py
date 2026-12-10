@@ -229,3 +229,78 @@ def test_register_keeps_every_name_registered():
     before = set(jwt.api_jws._jws_global_obj.get_algorithms())
     register_algorithms()
     assert set(jwt.api_jws._jws_global_obj.get_algorithms()) == before
+
+
+# --- KMS key metadata -------------------------------------------------------
+
+
+@pytest.mark.parametrize("key_usage", ["ENCRYPT_DECRYPT", "KEY_AGREEMENT", None])
+@pytest.mark.parametrize("check_curve_on_sign", [True, False])
+def test_key_without_sign_verify_usage_rejected(kms, key_usage, check_curve_on_sign):
+    key = KMSKey(
+        kms.add_key(RSA_KEY, KeyUsage=key_usage),
+        kms,  # type: ignore[arg-type]
+        check_curve_on_sign=check_curve_on_sign,
+    )
+    token = jwt.encode({"sub": "x"}, make_key(kms, RSA_KEY), algorithm="RS256")
+    with pytest.raises(jwt.InvalidKeyError, match="SIGN_VERIFY"):
+        jwt.decode(token, key, algorithms=["RS256"])
+    with pytest.raises(jwt.InvalidKeyError, match="SIGN_VERIFY"):
+        key.public_key()
+
+
+def test_key_without_sign_verify_usage_rejected_before_signing(kms):
+    private = ec.generate_private_key(ec.SECP256R1())
+    key = KMSKey(kms.add_key(private, KeyUsage="KEY_AGREEMENT"), kms)  # type: ignore[arg-type]
+    with pytest.raises(jwt.InvalidKeyError, match="SIGN_VERIFY"):
+        jwt.encode({"sub": "x"}, key, algorithm="ES256")
+    assert kms.sign_calls == []
+
+
+def test_rejected_metadata_is_not_cached(kms):
+    key = KMSKey(kms.add_key(RSA_KEY, KeyUsage="ENCRYPT_DECRYPT"), kms)  # type: ignore[arg-type]
+    for _ in range(2):
+        with pytest.raises(jwt.InvalidKeyError):
+            key.public_key()
+    assert kms.get_public_key_calls == 2
+
+
+def test_signing_algorithm_not_allowed_by_kms_rejected(kms):
+    # KMS says the key only allows PKCS#1 v1.5 signing, so PS256 must not verify.
+    key = KMSKey(
+        kms.add_key(RSA_KEY, SigningAlgorithms=["RSASSA_PKCS1_V1_5_SHA_256"]),
+        kms,  # type: ignore[arg-type]
+    )
+    token = jwt.encode({"sub": "x"}, make_key(kms, RSA_KEY), algorithm="PS256")
+    with pytest.raises(jwt.InvalidKeyError, match="RSASSA_PSS_SHA_256"):
+        jwt.decode(token, key, algorithms=["PS256"])
+    token = jwt.encode({"sub": "x"}, key, algorithm="RS256")
+    assert jwt.decode(token, key, algorithms=["RS256"]) == {"sub": "x"}
+
+
+def test_missing_signing_algorithms_rejected(kms):
+    key = KMSKey(kms.add_key(RSA_KEY, SigningAlgorithms=None), kms)  # type: ignore[arg-type]
+    token = jwt.encode({"sub": "x"}, make_key(kms, RSA_KEY), algorithm="RS256")
+    with pytest.raises(jwt.InvalidKeyError):
+        jwt.decode(token, key, algorithms=["RS256"])
+
+
+def test_signing_algorithms_reported(kms):
+    key = make_key(kms, ec.generate_private_key(ec.SECP384R1()))
+    assert key.signing_algorithms() == ("ECDSA_SHA_384",)
+    assert key.signing_algorithms() == ("ECDSA_SHA_384",)
+    assert kms.get_public_key_calls == 1
+
+
+# --- Immutable key identity -------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("attribute", "value"), [("key_id", "alias/other"), ("check_curve_on_sign", False)]
+)
+def test_key_identity_is_read_only(kms, attribute, value):
+    key = make_key(kms, RSA_KEY)
+    original = getattr(key, attribute)
+    with pytest.raises(AttributeError):
+        setattr(key, attribute, value)
+    assert getattr(key, attribute) == original

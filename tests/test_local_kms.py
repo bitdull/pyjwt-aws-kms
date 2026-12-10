@@ -165,3 +165,22 @@ def test_key_resolved_by_alias_and_by_key_id_agree(client):
     assert jwt.decode(token, KMSKey(key_id, client), algorithms=["ES256"]) == {
         "sub": "x"
     }
+
+
+@pytest.mark.parametrize(
+    ("alg", "alias"),
+    [
+        ("RS256", "alias/seed_rsa_2048_encrypt_decrypt"),
+        ("ES256", "alias/seed_ecc_nist_p256_key_agreement"),
+    ],
+)
+def test_key_without_sign_verify_usage_rejected(client, alg, alias):
+    try:
+        client.describe_key(KeyId=alias)
+    except ClientError as e:
+        if e.response["Error"]["Code"] == "NotFoundException":
+            pytest.skip(f"{alias} does not exist")
+        raise
+    token = jwt.encode({"sub": "x"}, KMSKey(CASES[alg], client), algorithm=alg)
+    with pytest.raises(jwt.InvalidKeyError, match="SIGN_VERIFY"):
+        jwt.decode(token, KMSKey(alias, client), algorithms=[alg])

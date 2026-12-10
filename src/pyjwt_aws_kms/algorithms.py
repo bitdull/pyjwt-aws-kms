@@ -56,9 +56,16 @@ class KMSAlgorithm(Algorithm):
     def _checked_public_key(self, key: KMSKey) -> Any:
         """The KMS key's public half, validated for this algorithm.
 
-        The delegate's ``prepare_key`` checks the key family and (for ECDSA) the
-        curve, raising :class:`jwt.InvalidKeyError` on a mismatch.
+        KMS's own metadata must allow this signing algorithm (and the key must be
+        ``SIGN_VERIFY``, checked by :meth:`KMSKey.public_key`). The delegate's
+        ``prepare_key`` then checks the key family and (for ECDSA) the curve. Any
+        mismatch raises :class:`jwt.InvalidKeyError`.
         """
+        if self.signing_algorithm not in key.signing_algorithms():
+            raise InvalidKeyError(
+                f"{key!r} does not allow the KMS signing algorithm "
+                f"{self.signing_algorithm}"
+            )
         try:
             return self._delegate.prepare_key(key.public_key())
         except TypeError as e:

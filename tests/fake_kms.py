@@ -35,28 +35,54 @@ def _key_accepts(key: Any, signing_algorithm: str) -> bool:
     return False
 
 
+def _signing_algorithms_for(key: Any) -> list[str]:
+    if isinstance(key, rsa.RSAPrivateKey):
+        return [
+            f"RSASSA_{scheme}_SHA_{bits}"
+            for scheme in ("PSS", "PKCS1_V1_5")
+            for bits in ("256", "384", "512")
+        ]
+    if isinstance(key, ec.EllipticCurvePrivateKey):
+        return [
+            a for a, curves in _ECDSA_CURVES.items() if isinstance(key.curve, curves)
+        ]
+    if isinstance(key, ed25519.Ed25519PrivateKey):
+        return ["ED25519_SHA_512"]
+    raise AssertionError(f"unsupported key {key!r}")
+
+
 class FakeKMS:
     def __init__(self) -> None:
         self._keys: dict[str, Any] = {}
+        # Overrides of the GetPublicKey metadata, keyed by key ID.
+        self._metadata: dict[str, dict[str, Any]] = {}
         self.sign_calls: list[dict[str, Any]] = []
         self.get_public_key_calls = 0
 
-    def add_key(self, private_key: Any) -> str:
+    def add_key(self, private_key: Any, **metadata: Any) -> str:
+        """Add a key. ``metadata`` overrides fields of the GetPublicKey response,
+        e.g. ``KeyUsage="ENCRYPT_DECRYPT"``; ``None`` removes the field."""
         key_id = f"key-{len(self._keys)}"
         self._keys[key_id] = private_key
+        self._metadata[key_id] = metadata
         return key_id
 
-    def get_public_key(self, KeyId: str) -> dict[str, bytes]:
+    def get_public_key(self, KeyId: str) -> dict[str, Any]:
         self.get_public_key_calls += 1
-        der = (
-            self._keys[KeyId]
-            .public_key()
-            .public_bytes(
-                serialization.Encoding.DER,
-                serialization.PublicFormat.SubjectPublicKeyInfo,
-            )
+        key = self._keys[KeyId]
+        der = key.public_key().public_bytes(
+            serialization.Encoding.DER,
+            serialization.PublicFormat.SubjectPublicKeyInfo,
         )
-        return {"PublicKey": der}
+        response = {
+            "KeyId": f"arn:aws:kms:eu-west-2:111122223333:key/{KeyId}",
+            "PublicKey": der,
+            "KeyUsage": "SIGN_VERIFY",
+            "SigningAlgorithms": _signing_algorithms_for(key),
+            **self._metadata[KeyId],
+        }
+        # An override of None means the field is absent from the response.
+        return {k: v for k, v in response.items() if v is not None}
 
     def sign(
         self, KeyId: str, Message: bytes, MessageType: str, SigningAlgorithm: str

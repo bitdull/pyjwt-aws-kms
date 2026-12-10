@@ -151,7 +151,7 @@ jobs:
 
       - name: Publish to PyPI
         # Prevent forks from blindly trying this.
-        if: ${{ github.repository == 'nsmithuk/pyjwt-aws-kms' }}
+        if: ${{ github.repository == 'bitdull/pyjwt-aws-kms' }}
         env:
           UV_PUBLISH_TOKEN: ${{ secrets.PYPI_API_TOKEN }}
         run: |
@@ -163,7 +163,7 @@ jobs:
 
       - name: Create coverage badge
         # Prevent forks from blindly trying this. Skipped until a gist is configured.
-        if: ${{ github.repository == 'nsmithuk/pyjwt-aws-kms' && vars.COVERAGE_GIST_ID != '' }}
+        if: ${{ github.repository == 'bitdull/pyjwt-aws-kms' && vars.COVERAGE_GIST_ID != '' }}
         uses: schneegans/dynamic-badges-action@v1.7.0
         with:
           auth: ${{ secrets.GIST_SECRET }}
