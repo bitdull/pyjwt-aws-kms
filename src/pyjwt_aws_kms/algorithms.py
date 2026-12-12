@@ -175,6 +175,11 @@ class KMSAlgorithm(Algorithm):
         delegate = self._require_delegate()
         if not isinstance(key, KMSKey):
             return delegate.verify(msg, key, sig)
+        if self.signing_algorithm not in key.signing_algorithms():
+            raise InvalidKeyError(
+                f"{key!r} does not allow the KMS signing algorithm "
+                f"{self.signing_algorithm}"
+            )
         try:
             # PyJWT checks the key family and, for ECDSA, the curve.
             public_key = delegate.prepare_key(key._loaded_public_key())
@@ -219,9 +224,9 @@ def register_algorithms(jws: jwt.PyJWS | None = None) -> None:
     enabled = set(target.get_algorithms())
     for name in _SPECS:
         existing = registry.get(name)
+        if isinstance(existing, KMSAlgorithm):
+            continue
         if existing is not None:
-            if isinstance(existing, KMSAlgorithm):
-                existing = existing._delegate
             # PyJWT has no public "replace", and unregister + register would leave
             # the name missing for a moment. Assigning the entry is one atomic step.
             registry[name] = KMSAlgorithm(name, existing)
