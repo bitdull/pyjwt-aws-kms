@@ -394,7 +394,7 @@ def test_register_covers_every_algorithm():
 
 
 def test_register_is_idempotent():
-    before = {n: jwt.get_algorithm_by_name(n)._delegate for n in CASES}  # type: ignore[attr-defined]
+    before = {n: jwt.get_algorithm_by_name(n) for n in CASES}
     names = set(jwt.api_jws._jws_global_obj.get_algorithms())
     register_algorithms()
     register_algorithms()
@@ -402,7 +402,7 @@ def test_register_is_idempotent():
         algorithm = jwt.get_algorithm_by_name(name)
         assert isinstance(algorithm, KMSAlgorithm)
         assert not isinstance(algorithm._delegate, KMSAlgorithm)
-        assert algorithm._delegate is before[name]
+        assert algorithm is before[name]
     assert set(jwt.api_jws._jws_global_obj.get_algorithms()) == names
 
 
