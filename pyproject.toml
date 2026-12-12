@@ -1,6 +1,6 @@
 [project]
 name = "pyjwt-aws-kms"
-version = "0.3.0"
+version = "1.0.0"
 description = "Sign JWTs with PyJWT using asymmetric keys in AWS KMS, without native dependencies"
 readme = "README.md"
 license = "MIT"
@@ -9,6 +9,21 @@ authors = [
     { name = "Neil Smith", email = "neil@nsmith.net" }
 ]
 requires-python = ">=3.12"
+keywords = ["aws", "kms", "jwt", "jws", "pyjwt", "signing"]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
+    "Topic :: Security :: Cryptography",
+    "Topic :: Software Development :: Libraries :: Python Modules",
+    "Typing :: Typed",
+]
 # Pure Python only: signing must not need cryptography or any other native extension.
 dependencies = [
     "boto3>=1.44.6",
