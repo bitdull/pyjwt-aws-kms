@@ -1,35 +1,57 @@
 # pyjwt-aws-kms
 
-Sign JSON Web Tokens with [PyJWT](https://pyjwt.readthedocs.io/) using an asymmetric key held in
-[AWS KMS](https://aws.amazon.com/kms/). The private key never leaves KMS: your application sends
-KMS the data to sign and gets a signature back.
+Sign asymmetric JWTs using AWS KMS without requiring native cryptographic dependencies. Optional
+local verification avoids per-token AWS requests.
+
+The library plugs into [PyJWT](https://pyjwt.readthedocs.io/). The private key never leaves
+[AWS KMS](https://aws.amazon.com/kms/): your application prepares what is to be signed, KMS signs it,
+and the library turns KMS's signature into a JWS signature.
 
 ```python
+from datetime import UTC, datetime, timedelta
+
 import jwt
 from pyjwt_aws_kms import KMSKey, register_algorithms
 
 register_algorithms()
 
-key = KMSKey("alias/my-signing-key")
+key = KMSKey("arn:aws:kms:eu-west-2:111122223333:key/1234abcd-12ab-34cd-56ef-1234567890ab")
 token = jwt.encode(
-    {"sub": "user-123"}, key, algorithm="ES256", headers={"kid": key.key_id}
+    {"sub": "user-123", "exp": datetime.now(tz=UTC) + timedelta(minutes=15)},
+    key,
+    algorithm="ES256",
 )
-claims = jwt.decode(token, key, algorithms=["ES256"])
 ```
 
-- Requires Python 3.12+ and PyJWT 2.15.1+ (with the `cryptography` extra, which is installed for you).
-- Signing calls KMS. Verification does not: it uses the key's public half, fetched once and cached.
-  Changes made in KMS afterwards (disabling the key, moving an alias) are not seen by verification;
-  see [Caching, aliases and revocation](#caching-aliases-and-revocation).
-- Asymmetric algorithms only. HMAC (HS256/384/512) is not supported yet.
+- Requires Python 3.12+ and PyJWT 2.x (2.15.1 or later).
+- **Signing** needs only pure-Python packages: `boto3`, `pyjwt` (without its `crypto` extra) and
+  `pyasn1`. `cryptography` is not required.
+- **Verification** is optional. With `pyjwt-aws-kms[verify]` installed, `jwt.decode` verifies
+  locally with the key's public half, fetched from KMS once and cached. It never calls KMS per
+  token.
+- Asymmetric KMS keys only. HMAC and KMS's own `Verify` API are deliberately not supported; see
+  [Not supported](#not-supported).
 
 ## Install
 
+To sign:
+
 ```sh
 pip install pyjwt-aws-kms
-# or
-uv add pyjwt-aws-kms
 ```
+
+To sign and verify:
+
+```sh
+pip install 'pyjwt-aws-kms[verify]'
+```
+
+The `verify` extra installs PyJWT's `crypto` extra, and with it `cryptography`. What matters is
+whether `cryptography` is available, not how it got there: if another dependency already installs
+it, verification works without the extra.
+
+Neither installation changes how signing works. Signing with a `KMSKey` uses the same code either
+way, and never uses `cryptography`.
 
 ## Usage
 
@@ -43,21 +65,24 @@ from pyjwt_aws_kms import register_algorithms
 register_algorithms()
 ```
 
-This extends PyJWT's standard algorithms (`RS256`, `ES256`, ...) so they also accept a KMS key.
-Anything else keeps working exactly as before: if you pass a normal key (a PEM string, a
-`cryptography` key object, a `PyJWK`), PyJWT handles it as it always did. You can mix KMS and
-local keys in the same application.
+This makes PyJWT's asymmetric algorithms (`RS256`, `ES256`, ...) accept a KMS key. Where PyJWT
+already has the algorithm (that is, when `cryptography` is installed), it is wrapped, and anything
+other than a `KMSKey` (a PEM string, a `cryptography` key object, a `PyJWK`) is handled exactly as
+before. You can mix KMS and local keys in the same application. Without `cryptography`, PyJWT has no
+asymmetric algorithms, so KMS-only ones are registered instead. PyJWT's HMAC algorithms and `none`
+are left alone.
 
 ### 2. Create a `KMSKey`
 
 ```python
 from pyjwt_aws_kms import KMSKey
 
-key = KMSKey("alias/my-signing-key")
+key = KMSKey("arn:aws:kms:eu-west-2:111122223333:key/1234abcd-12ab-34cd-56ef-1234567890ab")
 ```
 
 The first argument is anything KMS accepts as a `KeyId`: a key ID, a key ARN, an alias name or an
-alias ARN.
+alias ARN. A key ARN names one key for good; an alias can be moved to another key. See
+[Caching, aliases and revocation](#caching-aliases-and-revocation) before using an alias.
 
 A `KMSKey` creates a default boto3 KMS client on first use. To control the region, credentials,
 retries or endpoint, pass your own:
@@ -66,7 +91,7 @@ retries or endpoint, pass your own:
 import boto3
 
 client = boto3.client("kms", region_name="eu-west-2")
-key = KMSKey("alias/my-signing-key", client)
+key = KMSKey("arn:aws:kms:eu-west-2:111122223333:key/1234abcd-...", client)
 ```
 
 Reuse one `KMSKey` per KMS key rather than creating one per request, so the cached public key is
@@ -76,72 +101,74 @@ reused.
 > opt out with `KMSKey(..., check_curve_on_sign=False)`. See
 > [Signing with ES256 and ES256K](#signing-with-es256-and-es256k).
 
-### 3. Sign and verify
+### 3. Sign
 
-Use the key as the `key` argument of `jwt.encode` and `jwt.decode`, with an `algorithm` that
-matches the KMS key's type (see below):
+Use the key as the `key` argument of `jwt.encode`, with an `algorithm` that matches the KMS key's
+type (see [Supported algorithms](#supported-algorithms)):
 
 ```python
 token = jwt.encode(
-    {"sub": "user-123", "iss": "https://example.com"},
+    {
+        "sub": "user-123",
+        "iss": "https://example.com",
+        "exp": datetime.now(tz=UTC) + timedelta(minutes=15),
+    },
     key,
     algorithm="RS256",
-    headers={"kid": key.key_id},
+    headers={"kid": "1234abcd-12ab-34cd-56ef-1234567890ab"},
 )
+```
 
+All the usual PyJWT behaviour (claims, headers, `PyJWT` instances) is unchanged. `kid` is not set
+automatically; see [Key rotation and `kid`](#key-rotation-and-kid).
+
+### 4. Verify (needs `pyjwt-aws-kms[verify]`)
+
+```python
 claims = jwt.decode(token, key, algorithms=["RS256"], issuer="https://example.com")
 ```
 
-All the usual PyJWT behaviour (claim validation, `options`, `PyJWT` instances) is unchanged.
-
-`kid` is not set automatically. If you want a key identifier in the header, pass it as above.
-If `key_id` is an alias, bear in mind that an alias can later point at a different key, so the same
-`kid` may come to name two keys. A key ARN or key ID makes a stable `kid`.
+The first verification fetches the public key with `kms:GetPublicKey`. After that, verification is
+local: no AWS request per token. Before verifying, the library checks that the KMS key's usage is
+`SIGN_VERIFY` and that its key spec and allowed signing algorithms match the token's algorithm (and,
+through PyJWT, the key's family and curve). A mismatch raises `jwt.InvalidKeyError`.
 
 When verifying, never build a `KMSKey` from the `kid` of an incoming token: the token is untrusted
 until verified. Look the `kid` up in a fixed set of keys you trust, and reject tokens whose `kid`
 isn't in it.
 
+### Without the verification dependencies
+
+Without `cryptography`, signing with a `KMSKey` works as normal. These raise `ImportError`, with a
+message saying to install `pyjwt-aws-kms[verify]`:
+
+- `jwt.decode` with a `KMSKey`. This happens before any request to KMS. The library never falls back
+  to KMS's `Verify` API.
+- `key.public_key()`, which returns a `cryptography` key object.
+- Using one of the asymmetric algorithms with an ordinary key, or for JWK import/export.
+
+`key.public_key_info()` works in either installation. It returns the public key as DER, with the
+key's metadata from KMS:
+
+```python
+info = key.public_key_info()
+info.der                 # DER-encoded SubjectPublicKeyInfo
+info.key_arn             # the concrete key's ARN, even if key_id is an alias
+info.key_spec            # e.g. "ECC_NIST_P256"
+info.key_usage           # "SIGN_VERIFY"
+info.signing_algorithms  # e.g. ("ECDSA_SHA_256",)
+```
+
 ### Verifying without KMS
 
 Because KMS keys are asymmetric, anyone with the public key can verify your tokens. They don't need
-AWS access or this library. You can fetch the public key once and give it to them (or publish it
-yourself, for example in a JWKS endpoint):
+AWS access or this library. Fetch the public key once and give it to them, or publish it yourself,
+for example in a JWKS endpoint:
 
 ```python
-public_key = key.public_key()  # a cryptography public key object
+public_key = key.public_key()  # a cryptography public key object (needs [verify])
 jwt.decode(token, public_key, algorithms=["RS256"])
 ```
-
-## Caching, aliases and revocation
-
-A `KMSKey` fetches its public key from KMS the first time it is needed, then keeps it for the life of
-the object. Verification never asks KMS again. That is what makes verification fast, free and
-independent of AWS availability, but it means verification does **not** track later changes in
-KMS. A `KMSKey` that has already fetched its public key carries on accepting tokens signed by that
-key after any of these:
-
-- disabling the KMS key, or scheduling it for deletion
-- removing the IAM permissions for `kms:GetPublicKey`
-- deleting the alias, or pointing it at a different key
-
-Disabling a KMS key stops new tokens being signed with it. It does not revoke trust in tokens
-already signed, or in its public key wherever that has been cached or published. To stop trusting a
-key, stop using every `KMSKey` (and every copy of the public key) that refers to it: typically by
-deploying new configuration and restarting. Keep token lifetimes (`exp`) short so that tokens
-signed before a key was withdrawn expire soon after.
-
-**Aliases.** Signing passes `key_id` to KMS on every call, so KMS resolves an alias afresh each
-time; verification uses the key that the alias pointed to when the public key was fetched. If the
-alias is moved to another key, a long-lived `KMSKey` signs with the new key while still verifying
-with the old one, and its own tokens fail to verify (with `ES256`/`ES256K`, the cached curve check
-also no longer describes the key being used). For that reason:
-
-- Prefer a key ARN to an alias, so signing and verification always use the same key.
-- If you rotate by moving an alias, create new `KMSKey` objects afterwards (for example by
-  restarting), in signers and verifiers alike.
-- Rotate by overlapping keys: verify with both the old and the new key (chosen by `kid`) until
-  tokens signed with the old key have expired.
 
 ## Supported algorithms
 
@@ -157,14 +184,18 @@ The JWT `algorithm` must match the KMS key's key spec:
 | `ES256K`                | `ECC_SECG_P256K1`                           | `ECDSA_SHA_256`                          |
 | `EdDSA`                 | `ECC_NIST_EDWARDS25519`                     | `ED25519_SHA_512`                        |
 
+Every algorithm can sign in both installations. Verifying needs `pyjwt-aws-kms[verify]`.
+[ML-DSA](#ml-dsa) is planned.
+
 The KMS key's usage must be `SIGN_VERIFY`. Whenever the library fetches the public key, it checks
-the metadata KMS returns with it: if the key usage isn't `SIGN_VERIFY` (an encryption or key
-agreement key, say), or the key doesn't allow the JWT algorithm's KMS signing algorithm, it raises
-`jwt.InvalidKeyError`. That applies to every verification, and to signing with `ES256` or `ES256K`.
-`key.signing_algorithms()` returns the signing algorithms KMS reports for the key.
+the metadata KMS returns with it. If the key usage isn't `SIGN_VERIFY` (an encryption or key
+agreement key, say), or the key spec or allowed signing algorithms don't match the JWT algorithm, it
+raises `jwt.InvalidKeyError`. That applies to every verification, and to signing with `ES256` or
+`ES256K`. `key.signing_algorithms()` returns the signing algorithms KMS reports for the key.
 
 Signing with an algorithm that doesn't match the key (for example `RS256` with an EC key) makes KMS
-reject the request, and boto3 raises its usual `ClientError`. `ES256` and `ES256K` are checked before KMS is called, as described next.
+reject the request, and boto3 raises its usual `ClientError`. `ES256` and `ES256K` are checked before
+KMS is called, as described next.
 
 ### Signing with ES256 and ES256K
 
@@ -172,22 +203,20 @@ reject the request, and boto3 raises its usual `ClientError`. `ES256` and `ES256
 apart. Given an `ECC_SECG_P256K1` key and `ES256` (or an `ECC_NIST_P256` key and `ES256K`), it would
 sign without complaint, producing a token that correct verifiers reject.
 
-To prevent that, the library checks the key's curve before signing with either algorithm, and raises
-`jwt.InvalidKeyError` if it doesn't match. This needs **`kms:GetPublicKey` as well as `kms:Sign`**.
-The public key is fetched once per `KMSKey`, then cached.
+To prevent that, the library checks the key spec that KMS reports before signing with either
+algorithm, and raises `jwt.InvalidKeyError` if it doesn't match. This needs **`kms:GetPublicKey` as
+well as `kms:Sign`**. The key information is fetched once per `KMSKey`, then cached. The signature
+is then requested from the key that was checked, by its key ARN, even if `KMSKey` was given an alias
+(see [Aliases](#aliases)).
 
 If you're sure the key matches the algorithm, you can opt out and sign with only `kms:Sign`:
 
 ```python
-key = KMSKey("alias/my-signing-key", check_curve_on_sign=False)
+key = KMSKey("arn:aws:kms:eu-west-2:111122223333:key/1234abcd-...", check_curve_on_sign=False)
 ```
 
-Opting out only affects signing. Verification always checks the key type and curve. The setting has
-no effect on other algorithms, which never fetch the public key to sign.
-
-Not supported: HMAC (`HS*`), RSA-OAEP / encryption keys, ML-DSA, and JWK export of a `KMSKey`
-itself (export `key.public_key()` instead). JWK import/export of ordinary keys through the
-registered algorithms keeps working.
+Opting out only affects signing. Verification always checks the key spec, family and curve. The
+setting has no effect on other algorithms, which never fetch the public key to sign.
 
 ## Permissions
 
@@ -199,6 +228,7 @@ The IAM principal needs, on the KMS key:
 | Sign with `ES256` or `ES256K`, using `check_curve_on_sign=False` | `kms:Sign` |
 | Sign with any other algorithm | `kms:Sign` |
 | Verify with the `KMSKey` (`jwt.decode`) | `kms:GetPublicKey` (called once per `KMSKey`, then cached) |
+| `key.public_key_info()`, `key.public_key()`, `key.signing_algorithms()` | `kms:GetPublicKey` (cached as above) |
 
 Example policy statement:
 
@@ -214,24 +244,88 @@ A service that only issues tokens needs just `kms:Sign`, unless it uses `ES256` 
 [opting out of the curve check](#signing-with-es256-and-es256k). One that only verifies needs just
 `kms:GetPublicKey`, or no AWS access at all if you hand it the public key.
 
-IAM resource ARNs refer to the key, not its alias, so use the key ARN in policies even if your
-code uses an alias.
+IAM resource ARNs refer to the key, not its alias, so use the key ARN in policies even if your code
+uses an alias. `ES256` and `ES256K` signing with the curve check sends KMS the key ARN rather than
+the alias, so a policy condition on `kms:RequestAlias` will not match those requests.
 
 ## How signing works
 
-- **Hashing is done locally.** For every algorithm except EdDSA, the library hashes the JWT's
-  signing input and sends KMS the digest (`MessageType=DIGEST`). KMS therefore never sees your
-  token contents, and there is no size limit on the payload.
-- **EdDSA** is the exception: KMS has no digest mode for Ed25519, so the raw signing input is sent
-  (`MessageType=RAW`). KMS limits that to 4096 bytes, so a larger token raises `ValueError`
-  before any request is made.
-- **ECDSA** signatures come back from KMS in DER form. They are converted to the fixed-width
-  `r || s` form that JWS requires.
-- **Verification** is done locally with `cryptography`, using the public key from
-  `GetPublicKey`. It does not call KMS's `Verify` API, so it costs nothing and isn't subject to KMS
-  request quotas. The key's usage and allowed signing algorithms (from KMS), and its family and
-  (for ECDSA) curve, are checked against the algorithm, so a token can't be verified with a key of
-  the wrong type or purpose.
+- **Digests are computed locally.** For every algorithm except EdDSA, the library hashes the JWT's
+  signing input with Python's `hashlib` (SHA-256, SHA-384 or SHA-512, as the algorithm requires) and
+  sends KMS only the digest (`MessageType=DIGEST`). KMS never sees your token contents, and there is
+  no size limit on the payload.
+- **EdDSA** is the exception: KMS has no digest mode for Ed25519 (`ED25519_SHA_512`), so the JWT's
+  signing input itself is sent (`MessageType=RAW`). This is standard Ed25519, so tokens interoperate
+  with any EdDSA verifier. KMS's prehashed variant (`ED25519_PH_SHA_512`) would not, and is not used.
+  KMS limits `RAW` messages to 4096 bytes, so a larger token raises `ValueError` before any request is
+  made.
+- **ECDSA** signatures come back from KMS in DER form. They are converted with `pyasn1` to the
+  fixed-width `r || s` form that JWS requires (32 bytes each for `ES256` and `ES256K`, 48 for
+  `ES384`, 66 for `ES512`). The conversion is strict: it accepts only the canonical DER encoding of
+  exactly two integers, each between 1 and the curve order minus 1, with nothing after them, and it
+  rejects over-long input before parsing. Anything else raises `ValueError`.
+- **Verification** is done locally by PyJWT's own algorithm (with `cryptography`), using the
+  public key from `GetPublicKey`. KMS's `Verify` API is never called.
+
+## Caching, aliases and revocation
+
+A `KMSKey` fetches its public key and metadata from KMS the first time they are needed, then keeps
+them for the life of the object. Concurrent first uses share a single request. There is no expiry and
+no refresh: create a new `KMSKey` to get fresh information. Verification never asks KMS again, which
+keeps it fast, free of per-token cost and independent of AWS availability, but it does **not** track
+later changes in KMS.
+
+### Revocation
+
+A `KMSKey` that has fetched its public key keeps accepting tokens signed by that key after any of
+these:
+
+- disabling the KMS key, or scheduling it for deletion
+- removing the IAM permissions for `kms:GetPublicKey`
+- deleting the alias, or pointing it at a different key
+
+Disabling or deleting a KMS key stops new tokens being signed with it. It does not revoke trust in
+tokens already signed, or in its public key wherever that has been cached or published. To stop
+trusting a key, stop using every `KMSKey` (and every copy of the public key) that refers to it:
+typically by deploying new configuration and restarting. Keep token lifetimes (`exp`) short so that
+tokens signed before a key was withdrawn expire soon after.
+
+### Aliases
+
+An alias is a movable name for a key, and KMS may take a moment to apply a change to one. What the
+library does with an alias depends on the operation:
+
+- **Ordinary signing follows the alias.** For every algorithm except `ES256` and `ES256K` with the
+  curve check, the alias is passed to KMS on every call, so tokens are signed with whichever key the
+  alias names at the time, even if a public key was cached earlier.
+- **Key-dependent signing uses the key it checked.** `ES256` and `ES256K` signing depends on the
+  key spec the library checked, so it signs with that key's ARN, not the alias. If the alias moves
+  between the check and the signature, the token is still signed by the checked key, never by an
+  unchecked one. (Future [ML-DSA](#ml-dsa) signing will work the same way.)
+- **Verification uses the cached public key**: the key the alias named when the `KMSKey` first
+  fetched it.
+
+So after an alias moves, a long-lived `KMSKey` may sign with one key and verify with another, and
+reject its own tokens. For that reason:
+
+- Use a key ARN when you need a stable key identity. `key.public_key_info().key_arn` gives the ARN of
+  the key an alias currently names.
+- If you rotate by moving an alias, create new `KMSKey` objects afterwards (for example by
+  restarting), in signers and verifiers alike.
+
+### Key rotation and `kid`
+
+The library does not manage rotation or `kid` values; that is up to your application. A typical
+approach:
+
+- Give each key a stable `kid`, for example its KMS key ID, and set it when signing
+  (`headers={"kid": ...}`). A key ARN also works as a `kid`, but it reveals your AWS account ID and
+  region to anyone who reads a token. An alias makes a poor `kid`, because the same name can come to
+  mean two keys.
+- To rotate, start signing with a new key (and new `kid`), while verifiers keep the old key, chosen by
+  `kid`, until every token signed with it has expired.
+- Previously issued tokens need the old public key until they expire, so don't schedule the old KMS
+  key's deletion until then (or keep a copy of its public key).
 
 ## Using your own `PyJWT` / `PyJWS` instance
 
@@ -242,15 +336,53 @@ By default `register_algorithms()` registers on PyJWT's global registry, which i
 import jwt
 from pyjwt_aws_kms import register_algorithms
 
-jws = jwt.PyJWS()
+jws = jwt.PyJWS(algorithms=["ES256"])
 register_algorithms(jws)
 
 jws.encode(b'{"sub":"x"}', key, algorithm="ES256")
 ```
 
+`register_algorithms()` never adds an algorithm that an instance was deliberately created without:
+
+- An algorithm the instance has is wrapped. Only the algorithms enabled on a
+  `PyJWS(algorithms=[...])` instance are wrapped.
+- An algorithm the instance lacks is added only if it was asked for. On the global registry,
+  that means every algorithm, if PyJWT is missing them because `cryptography` isn't installed.
+  An algorithm unregistered from the global registry when `cryptography` is installed is not
+  added back. On a `PyJWS`, it means the names passed in `algorithms=[...]`.
+
+So without `cryptography`, a plain `jwt.PyJWS()` (whose defaults then include no asymmetric
+algorithms) gets none. List the ones you want: `jwt.PyJWS(algorithms=["ES256"])`.
+
 Calling `register_algorithms()` more than once is safe, as is calling it while other threads are
-encoding or decoding. On a `PyJWS(algorithms=[...])` instance, only the enabled algorithms are
-wrapped.
+encoding or decoding.
+
+## Not supported
+
+This library is deliberately limited to signing with asymmetric KMS keys:
+
+- **HMAC** (`HS256`/`384`/`512`), and KMS's `GenerateMac`/`VerifyMac`.
+- **KMS's `Verify` API.** Verification is always local. KMS is not used as a fallback, even
+  without `cryptography`.
+- **Key management**: rotation, cache expiry or refresh, and shared or distributed caching.
+- **Claims and algorithm choice**: the library doesn't add claims or choose an algorithm for you.
+- **JWK export of a `KMSKey` itself.** Export `key.public_key()` instead. JWK import/export of
+  ordinary keys through the registered algorithms keeps working (with `cryptography`).
+- RSA-OAEP and other encryption keys, SM2, and `ED25519_PH_SHA_512`.
+
+## ML-DSA
+
+KMS supports ML-DSA (FIPS 204) keys, but PyJWT does not yet have ML-DSA algorithms (proposed in
+[jpadilla/pyjwt#1256](https://github.com/jpadilla/pyjwt/pull/1256)), so this library doesn't offer
+them yet. The planned approach, once PyJWT releases them:
+
+1. Fetch and cache the ML-DSA public key and metadata from KMS, as for `ES256`.
+2. Check that the key spec (`ML_DSA_44`, `ML_DSA_65` or `ML_DSA_87`) matches the JWT algorithm.
+3. Compute the external message representative μ over the JWS signing input locally, with
+   [`mldsa-mu`](https://github.com/bitdull/mldsa-mu-py), a small, pure-Python library.
+4. Sign μ with `MessageType=EXTERNAL_MU` and `SigningAlgorithm=ML_DSA_SHAKE_256`, using the ARN of
+   the key whose public key was used for μ.
+5. Verify through PyJWT's ML-DSA algorithm, as for the other algorithms.
 
 ## Local development against Local KMS
 
@@ -273,7 +405,8 @@ key = KMSKey("alias/seed_ecc_nist_p256_sign_verify", client)
 
 ## Development
 
-The project uses [uv](https://docs.astral.sh/uv/) and hatchling.
+The project uses [uv](https://docs.astral.sh/uv/) and hatchling. The dev environment includes
+`cryptography`, so it runs every test.
 
 ```sh
 uv sync                  # create .venv and install dependencies
@@ -282,12 +415,23 @@ uv run ruff check .
 uv run mypy src
 ```
 
-There are two kinds of test:
+The tests:
 
-- **Unit tests** (`tests/test_kms.py`) use an in-process fake KMS client, so they need nothing
-  running.
-- **Functional tests** (`tests/test_local_kms.py`) run against a real KMS endpoint and are skipped
-  if none is reachable.
+- **`tests/test_core.py` and `tests/test_der.py`** don't use `cryptography`. They run in both
+  installations, with a stub KMS client that can't sign. To run them as the core installation does,
+  without `cryptography`:
+
+  ```sh
+  uv build
+  PYJWT_AWS_KMS_CORE_TESTS=true uv run --isolated --no-project --with dist/*.whl --with pytest \
+    pytest tests/test_core.py tests/test_der.py
+  ```
+
+- **`tests/test_kms.py`** (marked `verify`) uses an in-process fake KMS client backed by real
+  `cryptography` keys, and verifies tokens locally.
+- **`tests/test_local_kms.py`** (marked `integration`) runs against a real KMS endpoint and is
+  skipped if none is reachable, or fails if `REQUIRE_KMS=true`. KMS's `Verify` API checks every
+  signature, so these tests also run without `cryptography` (`-m "not verify"`).
 
 To run the functional tests against Local KMS, start it with the seed file, then run pytest:
 
@@ -306,8 +450,8 @@ REAL_KMS=true uv run pytest tests/test_local_kms.py
 
 The aliases listed in `CASES` in `tests/test_local_kms.py` (for example
 `alias/seed_rsa_2048_sign_verify`) must exist in that account and region. They match the keys
-seeded into the Local KMS image. The identity needs `kms:DescribeKey`, `kms:GetPublicKey` and
-`kms:Sign` on them.
+seeded into the Local KMS image. The identity needs `kms:DescribeKey`, `kms:GetPublicKey`,
+`kms:Sign` and `kms:Verify` on them. Tests that create keys are skipped against real AWS.
 
 ## Licence
 
