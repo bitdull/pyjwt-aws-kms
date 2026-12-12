@@ -1,12 +1,14 @@
 """PyJWT algorithms that sign with AWS KMS.
 
-Signing with a :class:`KMSKey` needs only the standard library and ``pyasn1``.
-Verification, and anything done with an ordinary key, is handed to PyJWT's own
-algorithm, which exists only when ``cryptography`` is installed.
+Signing with a :class:`KMSKey`, including fetching its public key, needs only the
+standard library and ``pyasn1``. Verification, and anything done with an ordinary
+key, is handed to PyJWT's own algorithm, which exists only when ``cryptography`` is
+installed.
 """
 
 from __future__ import annotations
 
+import functools
 import hashlib
 from typing import Any, NamedTuple, override
 
@@ -18,7 +20,7 @@ from pyasn1.codec.der import encoder as der_encoder
 from pyasn1.error import PyAsn1Error
 from pyasn1.type import namedtype, univ
 
-from .key import _NEEDS_CRYPTOGRAPHY, KMSKey, PublicKeyInfo
+from .key import KMSKey, KMSPublicKey
 
 
 class _Spec(NamedTuple):
@@ -76,6 +78,11 @@ _AMBIGUOUS_SIGNING_ALGORITHM = "ECDSA_SHA_256"
 # KMS limit for MessageType=RAW.
 _MAX_RAW_MESSAGE_BYTES = 4096
 
+_NEEDS_CRYPTOGRAPHY = (
+    "needs the cryptography package (signing with a KMSKey does not). "
+    "Install it with: pip install 'pyjwt-aws-kms[verify]'"
+)
+
 
 class _ECDSASignature(univ.Sequence):
     """Ecdsa-Sig-Value (RFC 3279): SEQUENCE { r INTEGER, s INTEGER }."""
@@ -112,6 +119,19 @@ def _der_to_raw_signature(der: bytes, order: int) -> bytes:
     return r.to_bytes(width, "big") + s.to_bytes(width, "big")
 
 
+@functools.lru_cache(maxsize=64)
+def _load_der_public_key(der: bytes) -> Any:
+    """A KMS public key as a ``cryptography`` object, for verification only.
+
+    Cached by the DER itself, so repeated verification doesn't parse it again and
+    the result can't belong to any other key. Only called once a delegate exists,
+    and PyJWT provides a delegate only if it could import ``cryptography``.
+    """
+    from cryptography.hazmat.primitives.serialization import load_der_public_key
+
+    return load_der_public_key(der)
+
+
 class KMSAlgorithm(Algorithm):
     """The JWT algorithm ``name``, signing with KMS when given a :class:`KMSKey`.
 
@@ -137,25 +157,25 @@ class KMSAlgorithm(Algorithm):
             )
         return self._delegate
 
-    def _checked_info(self, key: KMSKey) -> PublicKeyInfo:
-        """The KMS key's cached metadata, which must allow this algorithm.
+    def _checked_public_key(self, key: KMSKey) -> KMSPublicKey:
+        """The KMS key's cached public key, whose metadata must allow this algorithm.
 
-        The key usage must be ``SIGN_VERIFY`` (checked by
-        :meth:`KMSKey.public_key_info`), and the key spec and allowed signing
-        algorithms must match this algorithm, else :class:`jwt.InvalidKeyError`.
+        The key usage must be ``SIGN_VERIFY`` (checked by :meth:`KMSKey.public_key`),
+        and the key spec and allowed signing algorithms must match this algorithm,
+        else :class:`jwt.InvalidKeyError`.
         """
-        info = key.public_key_info()
-        if info.key_spec not in self._spec.key_specs:
+        public_key = key.public_key()
+        if public_key.key_spec not in self._spec.key_specs:
             raise InvalidKeyError(
-                f"{key!r} has key spec {info.key_spec}, which cannot be used "
+                f"{key!r} has key spec {public_key.key_spec}, which cannot be used "
                 f"for {self._name}"
             )
-        if self.signing_algorithm not in info.signing_algorithms:
+        if self.signing_algorithm not in public_key.signing_algorithms:
             raise InvalidKeyError(
                 f"{key!r} does not allow the KMS signing algorithm "
                 f"{self.signing_algorithm}"
             )
-        return info
+        return public_key
 
     @override
     def compute_hash_digest(self, bytestr: bytes) -> bytes:
@@ -190,7 +210,7 @@ class KMSAlgorithm(Algorithm):
             key.check_curve_on_sign
             and self.signing_algorithm == _AMBIGUOUS_SIGNING_ALGORITHM
         ):
-            key_id = self._checked_info(key).key_arn
+            key_id = self._checked_public_key(key).key_arn
 
         if self._spec.hash_name is None:
             if len(msg) > _MAX_RAW_MESSAGE_BYTES:
@@ -219,10 +239,10 @@ class KMSAlgorithm(Algorithm):
         delegate = self._require_delegate()
         if not isinstance(key, KMSKey):
             return delegate.verify(msg, key, sig)
-        self._checked_info(key)
+        der = self._checked_public_key(key).der
         try:
             # Also checks the key family and (for ECDSA) the curve.
-            public_key = delegate.prepare_key(key.public_key())
+            public_key = delegate.prepare_key(_load_der_public_key(der))
         except TypeError as e:
             # Delegates raise TypeError for a cryptography key of the wrong family.
             raise InvalidKeyError(
@@ -237,7 +257,7 @@ class KMSAlgorithm(Algorithm):
         if isinstance(key_obj, KMSKey):
             raise NotImplementedError(
                 "KMSAlgorithm does not support JWK export of a KMSKey; "
-                "export key.public_key() instead"
+                "load key.public_key().der with cryptography and export that"
             )
         delegate = self._require_delegate()
         if as_dict:

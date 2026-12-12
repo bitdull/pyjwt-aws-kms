@@ -270,8 +270,8 @@ def test_alias_moved_between_key_lookup_and_signing(client):
     client.create_alias(AliasName=ec_alias, TargetKeyId=p256)
     client.create_alias(AliasName=rsa_alias, TargetKeyId=rsa_old)
     ec_key, rsa_key = KMSKey(ec_alias, client), KMSKey(rsa_alias, client)
-    ec_key.public_key_info()
-    rsa_key.public_key_info()
+    ec_key.public_key()
+    rsa_key.public_key()
 
     client.update_alias(AliasName=ec_alias, TargetKeyId=secp256k1)
     client.update_alias(AliasName=rsa_alias, TargetKeyId=rsa_new)

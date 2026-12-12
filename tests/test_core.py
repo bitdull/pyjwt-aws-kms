@@ -21,7 +21,7 @@ from jwt.algorithms import has_crypto
 from pyasn1.codec.der import encoder
 from pyasn1.type import univ
 
-from pyjwt_aws_kms import KMSAlgorithm, KMSKey, PublicKeyInfo, register_algorithms
+from pyjwt_aws_kms import KMSAlgorithm, KMSKey, KMSPublicKey, register_algorithms
 from pyjwt_aws_kms.algorithms import _SPECS
 
 from .stub_kms import StubKMS
@@ -237,26 +237,26 @@ def test_rejected_metadata_is_not_cached(kms):
     key = make_key(kms, "ECC_NIST_P256", metadata={"KeyUsage": "ENCRYPT_DECRYPT"})
     for _ in range(2):
         with pytest.raises(jwt.InvalidKeyError, match="SIGN_VERIFY"):
-            key.public_key_info()
+            key.public_key()
     assert kms.get_public_key_calls == 2
 
 
 # --- Aliases and the key information cache ----------------------------------
 
 
-def test_public_key_info(kms):
+def test_public_key(kms):
     key_id = kms.add_key("ECC_NIST_P384")
     kms.set_alias("alias/a", key_id)
     key = KMSKey("alias/a", kms)  # type: ignore[arg-type]
-    info = key.public_key_info()
-    assert info == PublicKeyInfo(
+    info = key.public_key()
+    assert info == KMSPublicKey(
         key_arn=kms.arn(key_id),
         der=f"public key of {key_id}".encode(),
         key_spec="ECC_NIST_P384",
         key_usage="SIGN_VERIFY",
         signing_algorithms=("ECDSA_SHA_384",),
     )
-    assert key.public_key_info() is info
+    assert key.public_key() is info
     assert key.signing_algorithms() == ("ECDSA_SHA_384",)
     assert kms.get_public_key_calls == 1
     with pytest.raises(AttributeError):
@@ -267,14 +267,14 @@ def test_ordinary_signing_follows_a_moved_alias(kms):
     old, new = kms.add_key("RSA_2048"), kms.add_key("RSA_2048")
     kms.set_alias("alias/signing", old)
     key = KMSKey("alias/signing", kms)  # type: ignore[arg-type]
-    key.public_key_info()  # cached, but plain signing doesn't depend on it
+    key.public_key()  # cached, but plain signing doesn't depend on it
 
     kms.set_alias("alias/signing", new)
     token = jwt.encode({"sub": "x"}, key, algorithm="RS256")
 
     assert kms.sign_calls[0]["KeyId"] == "alias/signing"
     assert signing_input_and_signature(token)[1] == new.encode()
-    assert key.public_key_info().key_arn == kms.arn(old)
+    assert key.public_key().key_arn == kms.arn(old)
 
 
 def test_key_dependent_signing_stays_on_the_checked_key(kms):
@@ -284,7 +284,7 @@ def test_key_dependent_signing_stays_on_the_checked_key(kms):
     kms.set_alias("alias/signing", checked)
     key = KMSKey("alias/signing", kms)  # type: ignore[arg-type]
 
-    key.public_key_info()
+    key.public_key()
     kms.set_alias("alias/signing", other)
     token = jwt.encode({"sub": "x"}, key, algorithm="ES256")
 
@@ -299,9 +299,9 @@ def test_key_dependent_signing_stays_on_the_checked_key(kms):
 def test_new_key_instance_fetches_current_key_info(kms):
     old, new = kms.add_key("ECC_NIST_P256"), kms.add_key("ECC_NIST_P256")
     kms.set_alias("alias/signing", old)
-    assert KMSKey("alias/signing", kms).public_key_info().key_arn == kms.arn(old)  # type: ignore[arg-type]
+    assert KMSKey("alias/signing", kms).public_key().key_arn == kms.arn(old)  # type: ignore[arg-type]
     kms.set_alias("alias/signing", new)
-    assert KMSKey("alias/signing", kms).public_key_info().key_arn == kms.arn(new)  # type: ignore[arg-type]
+    assert KMSKey("alias/signing", kms).public_key().key_arn == kms.arn(new)  # type: ignore[arg-type]
 
 
 def test_concurrent_first_use_fetches_once_and_agrees(kms):
@@ -315,9 +315,9 @@ def test_concurrent_first_use_fetches_once_and_agrees(kms):
         kms.set_alias("alias/signing", second)
 
     kms.on_get_public_key = slow_fetch
-    results: list[PublicKeyInfo] = []
+    results: list[KMSPublicKey] = []
     threads = [
-        threading.Thread(target=lambda: results.append(key.public_key_info()))
+        threading.Thread(target=lambda: results.append(key.public_key()))
         for _ in range(8)
     ]
     for t in threads:
@@ -359,14 +359,17 @@ def test_ordinary_keys_without_delegate_raise_import_error(call):
         call(KMSAlgorithm("ES256"))
 
 
-def test_public_key_without_cryptography_raises_import_error(kms, monkeypatch):
-    # Hide cryptography (None in sys.modules makes the import fail) in either env.
-    monkeypatch.setitem(
-        sys.modules, "cryptography.hazmat.primitives.serialization", None
-    )
-    key = make_key(kms, "ECC_NIST_P256")
-    with pytest.raises(ImportError, match=r"pyjwt-aws-kms\[verify\]"):
-        key.public_key()
+def test_public_key_and_key_dependent_signing_need_no_cryptography(kms, monkeypatch):
+    # Hide cryptography (None in sys.modules makes an import fail), even in the
+    # dev environment where it is installed and may already be imported.
+    for name in [m for m in sys.modules if m.split(".")[0] == "cryptography"]:
+        monkeypatch.setitem(sys.modules, name, None)
+    monkeypatch.setitem(sys.modules, "cryptography", None)
+    key = make_key(kms, "ECC_NIST_P256", der_signature(1, 1))
+    assert key.public_key().key_spec == "ECC_NIST_P256"
+    # ES256 signing depends on the public key's metadata (as ML-DSA will).
+    jwt.encode({"sub": "x"}, key, algorithm="ES256")
+    assert kms.sign_calls[0]["KeyId"] == key.public_key().key_arn
 
 
 @pytest.mark.skipif(has_crypto, reason="needs PyJWT without cryptography")

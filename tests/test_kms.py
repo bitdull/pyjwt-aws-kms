@@ -11,7 +11,11 @@ from cryptography.hazmat.primitives.asymmetric import ec, ed25519, rsa
 from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
 
 from pyjwt_aws_kms import KMSAlgorithm, KMSKey, register_algorithms
-from pyjwt_aws_kms.algorithms import _SPECS, _der_to_raw_signature
+from pyjwt_aws_kms.algorithms import (
+    _SPECS,
+    _der_to_raw_signature,
+    _load_der_public_key,
+)
 
 from .fake_kms import FakeKMS
 
@@ -361,16 +365,15 @@ def test_verify_rejects_key_spec_mismatch(kms, alg, curve, claimed_key_spec):
         jwt.decode(token, key, algorithms=[alg])
 
 
-def test_public_key_matches_and_is_cached_with_key_info(kms):
+def test_public_key_matches_and_its_loaded_form_is_cached(kms):
     key = make_key(kms, RSA_KEY)
-    public_key = key.public_key()
-    assert public_key is key.public_key()
-    assert (
-        public_key.public_bytes(
-            serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo
-        )
-        == key.public_key_info().der
+    der = key.public_key().der
+    assert der == RSA_KEY.public_key().public_bytes(
+        serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo
     )
+    token = jwt.encode({"sub": "x"}, key, algorithm="RS256")
+    jwt.decode(token, key, algorithms=["RS256"])
+    assert _load_der_public_key(der) is _load_der_public_key(der)
     assert kms.get_public_key_calls == 1
 
 

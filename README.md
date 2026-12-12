@@ -139,24 +139,25 @@ isn't in it.
 
 ### Without the verification dependencies
 
-Without `cryptography`, signing with a `KMSKey` works as normal. These raise `ImportError`, with a
-message saying to install `pyjwt-aws-kms[verify]`:
+Without `cryptography`, signing with a `KMSKey` and fetching its public key work as normal. Only
+these raise `ImportError`, with a message saying to install `pyjwt-aws-kms[verify]`:
 
 - `jwt.decode` with a `KMSKey`. This happens before any request to KMS. The library never falls back
   to KMS's `Verify` API.
-- `key.public_key()`, which returns a `cryptography` key object.
 - Using one of the asymmetric algorithms with an ordinary key, or for JWK import/export.
 
-`key.public_key_info()` works in either installation. It returns the public key as DER, with the
-key's metadata from KMS:
+### The public key
+
+`key.public_key()` works in either installation. It returns the public key as DER, with the key's
+metadata from KMS, fetched once with `kms:GetPublicKey` and cached:
 
 ```python
-info = key.public_key_info()
-info.der                 # DER-encoded SubjectPublicKeyInfo
-info.key_arn             # the concrete key's ARN, even if key_id is an alias
-info.key_spec            # e.g. "ECC_NIST_P256"
-info.key_usage           # "SIGN_VERIFY"
-info.signing_algorithms  # e.g. ("ECDSA_SHA_256",)
+public_key = key.public_key()
+public_key.der                 # DER-encoded SubjectPublicKeyInfo
+public_key.key_arn             # the concrete key's ARN, even if key_id is an alias
+public_key.key_spec            # e.g. "ECC_NIST_P256"
+public_key.key_usage           # "SIGN_VERIFY"
+public_key.signing_algorithms  # e.g. ("ECDSA_SHA_256",)
 ```
 
 ### Verifying without KMS
@@ -166,7 +167,9 @@ AWS access or this library. Fetch the public key once and give it to them, or pu
 for example in a JWKS endpoint:
 
 ```python
-public_key = key.public_key()  # a cryptography public key object (needs [verify])
+from cryptography.hazmat.primitives.serialization import load_der_public_key
+
+public_key = load_der_public_key(key.public_key().der)
 jwt.decode(token, public_key, algorithms=["RS256"])
 ```
 
@@ -228,7 +231,7 @@ The IAM principal needs, on the KMS key:
 | Sign with `ES256` or `ES256K`, using `check_curve_on_sign=False` | `kms:Sign` |
 | Sign with any other algorithm | `kms:Sign` |
 | Verify with the `KMSKey` (`jwt.decode`) | `kms:GetPublicKey` (called once per `KMSKey`, then cached) |
-| `key.public_key_info()`, `key.public_key()`, `key.signing_algorithms()` | `kms:GetPublicKey` (cached as above) |
+| `key.public_key()`, `key.signing_algorithms()` | `kms:GetPublicKey` (cached as above) |
 
 Example policy statement:
 
@@ -265,7 +268,8 @@ the alias, so a policy condition on `kms:RequestAlias` will not match those requ
   exactly two integers, each between 1 and the curve order minus 1, with nothing after them, and it
   rejects over-long input before parsing. Anything else raises `ValueError`.
 - **Verification** is done locally by PyJWT's own algorithm (with `cryptography`), using the
-  public key from `GetPublicKey`. KMS's `Verify` API is never called.
+  public key from `GetPublicKey`. KMS's `Verify` API is never called. Verification is the only
+  thing that loads the public key into `cryptography`; fetching and checking it don't need it.
 
 ## Caching, aliases and revocation
 
@@ -308,8 +312,8 @@ library does with an alias depends on the operation:
 So after an alias moves, a long-lived `KMSKey` may sign with one key and verify with another, and
 reject its own tokens. For that reason:
 
-- Use a key ARN when you need a stable key identity. `key.public_key_info().key_arn` gives the ARN of
-  the key an alias currently names.
+- Use a key ARN when you need a stable key identity. `key.public_key().key_arn` gives the ARN of the
+  key an alias names (when first fetched).
 - If you rotate by moving an alias, create new `KMSKey` objects afterwards (for example by
   restarting), in signers and verifiers alike.
 
@@ -366,7 +370,8 @@ This library is deliberately limited to signing with asymmetric KMS keys:
   without `cryptography`.
 - **Key management**: rotation, cache expiry or refresh, and shared or distributed caching.
 - **Claims and algorithm choice**: the library doesn't add claims or choose an algorithm for you.
-- **JWK export of a `KMSKey` itself.** Export `key.public_key()` instead. JWK import/export of
+- **JWK export of a `KMSKey` itself.** Load `key.public_key().der` with `cryptography` and export
+  that instead. JWK import/export of
   ordinary keys through the registered algorithms keeps working (with `cryptography`).
 - RSA-OAEP and other encryption keys, SM2, and `ED25519_PH_SHA_512`.
 
@@ -423,7 +428,8 @@ The tests:
 
   ```sh
   uv build
-  PYJWT_AWS_KMS_CORE_TESTS=true uv run --isolated --no-project --with dist/*.whl --with pytest \
+  PYJWT_AWS_KMS_CORE_TESTS=true uv run --refresh-package pyjwt-aws-kms --isolated --no-project \
+    --with dist/*.whl --with pytest \
     pytest tests/test_core.py tests/test_der.py
   ```
 
