@@ -129,9 +129,9 @@ claims = jwt.decode(token, key, algorithms=["RS256"], issuer="https://example.co
 ```
 
 The first verification fetches the public key with `kms:GetPublicKey`. After that, verification is
-local: no AWS request per token. Before verifying, the library checks that the KMS key's usage is
-`SIGN_VERIFY` and that its key spec and allowed signing algorithms match the token's algorithm (and,
-through PyJWT, the key's family and curve). A mismatch raises `jwt.InvalidKeyError`.
+local: no AWS request per token. The library checks that the KMS key's usage is `SIGN_VERIFY`, and
+PyJWT checks that the key's family and (for ECDSA) curve match the token's algorithm. A mismatch
+raises `jwt.InvalidKeyError`.
 
 When verifying, never build a `KMSKey` from the `kid` of an incoming token: the token is untrusted
 until verified. Look the `kid` up in a fixed set of keys you trust, and reject tokens whose `kid`
@@ -156,7 +156,6 @@ public_key = key.public_key()
 public_key.der                 # DER-encoded SubjectPublicKeyInfo
 public_key.key_arn             # the concrete key's ARN, even if key_id is an alias
 public_key.key_spec            # e.g. "ECC_NIST_P256"
-public_key.key_usage           # "SIGN_VERIFY"
 public_key.signing_algorithms  # e.g. ("ECDSA_SHA_256",)
 ```
 
@@ -191,10 +190,9 @@ Every algorithm can sign in both installations. Verifying needs `pyjwt-aws-kms[v
 [ML-DSA](#ml-dsa) is planned.
 
 The KMS key's usage must be `SIGN_VERIFY`. Whenever the library fetches the public key, it checks
-the metadata KMS returns with it. If the key usage isn't `SIGN_VERIFY` (an encryption or key
-agreement key, say), or the key spec or allowed signing algorithms don't match the JWT algorithm, it
-raises `jwt.InvalidKeyError`. That applies to every verification, and to signing with `ES256` or
-`ES256K`. `key.signing_algorithms()` returns the signing algorithms KMS reports for the key.
+the usage KMS reports, and raises `jwt.InvalidKeyError` for anything else (an encryption or key
+agreement key, say). That applies to every verification, and to signing with `ES256` or `ES256K`.
+`key.signing_algorithms()` returns the signing algorithms KMS reports for the key.
 
 Signing with an algorithm that doesn't match the key (for example `RS256` with an EC key) makes KMS
 reject the request, and boto3 raises its usual `ClientError`. `ES256` and `ES256K` are checked before
@@ -218,7 +216,7 @@ If you're sure the key matches the algorithm, you can opt out and sign with only
 key = KMSKey("arn:aws:kms:eu-west-2:111122223333:key/1234abcd-...", check_curve_on_sign=False)
 ```
 
-Opting out only affects signing. Verification always checks the key spec, family and curve. The
+Opting out only affects signing. Verification always checks the key's family and curve. The
 setting has no effect on other algorithms, which never fetch the public key to sign.
 
 ## Permissions
@@ -264,9 +262,10 @@ the alias, so a policy condition on `kms:RequestAlias` will not match those requ
   made.
 - **ECDSA** signatures come back from KMS in DER form. They are converted with `pyasn1` to the
   fixed-width `r || s` form that JWS requires (32 bytes each for `ES256` and `ES256K`, 48 for
-  `ES384`, 66 for `ES512`). The conversion is strict: it accepts only the canonical DER encoding of
-  exactly two integers, each between 1 and the curve order minus 1, with nothing after them, and it
-  rejects over-long input before parsing. Anything else raises `ValueError`.
+  `ES384`, 66 for `ES512`). KMS is trusted to produce valid signatures, so the conversion only makes
+  sure it is unambiguous: it accepts only the canonical DER encoding of exactly two positive integers
+  that fit the width, with nothing after them, and it rejects over-long input before parsing.
+  Anything else raises `ValueError`.
 - **Verification** is done locally by PyJWT's own algorithm (with `cryptography`), using the
   public key from `GetPublicKey`. KMS's `Verify` API is never called. Verification is the only
   thing that loads the public key into `cryptography`; fetching and checking it don't need it.

@@ -100,10 +100,8 @@ def test_cryptography_is_not_installed():
 def test_sign(kms, alg):
     key_spec, digest, width = CASES[alg]
     if width:
-        # The largest r (usually with a leading zero byte in DER) and a small s
-        # (left-padded in JWS). The orders are checked against cryptography in
-        # test_kms.py.
-        r, s = _SPECS[alg].ec_order - 1, 7  # type: ignore[operator]
+        # The widest r (a leading zero byte in DER) and a small s (left-padded).
+        r, s = (1 << (8 * width)) - 1, 7
         canned = der_signature(r, s)
     else:
         canned = f"{alg} signature".encode()
@@ -161,7 +159,7 @@ def test_eddsa_raw_message_limit(kms):
 
 def test_malformed_ecdsa_signature_from_kms_rejected(kms):
     key = make_key(kms, "ECC_NIST_P384", b"\x30\x00")
-    with pytest.raises(ValueError, match="ECDSA signature from KMS"):
+    with pytest.raises(ValueError, match="malformed ECDSA signature"):
         jwt.encode({"sub": "x"}, key, algorithm="ES384")
 
 
@@ -202,8 +200,6 @@ def test_es256_and_es256k_check_key_spec_before_signing(kms, alg, key_spec):
     "metadata",
     [
         {"KeySpec": None},
-        {"SigningAlgorithms": None},
-        {"SigningAlgorithms": ["ECDSA_SHA_384"]},
         {"KeyUsage": "KEY_AGREEMENT"},
         {"KeyUsage": None},
     ],
@@ -253,7 +249,6 @@ def test_public_key(kms):
         key_arn=kms.arn(key_id),
         der=f"public key of {key_id}".encode(),
         key_spec="ECC_NIST_P384",
-        key_usage="SIGN_VERIFY",
         signing_algorithms=("ECDSA_SHA_384",),
     )
     assert key.public_key() is info

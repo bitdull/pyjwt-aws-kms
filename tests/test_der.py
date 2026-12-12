@@ -10,7 +10,6 @@ import pytest
 
 from pyjwt_aws_kms.algorithms import _SPECS, _der_to_raw_signature
 
-ORDERS = {alg: _SPECS[alg].ec_order for alg in ("ES256", "ES384", "ES512", "ES256K")}
 WIDTHS = {"ES256": 32, "ES384": 48, "ES512": 66, "ES256K": 32}
 
 
@@ -36,33 +35,29 @@ def signature(*parts: bytes) -> bytes:
     return tlv(0x30, b"".join(parts))
 
 
-def expected(alg: str, r: int, s: int) -> bytes:
-    return r.to_bytes(WIDTHS[alg], "big") + s.to_bytes(WIDTHS[alg], "big")
+def test_widths():
+    assert {alg: _SPECS[alg].signature_width for alg in WIDTHS} == WIDTHS
 
 
-@pytest.mark.parametrize("alg", ORDERS)
+@pytest.mark.parametrize(("alg", "width"), WIDTHS.items())
 @pytest.mark.parametrize(
     "rs",
     [
-        lambda n: (1, 1),
-        lambda n: (n - 1, n - 1),
-        lambda n: (n // 2, 0x7F),  # high bit set: a leading zero byte in DER
-        lambda n: (0x80, n >> 9),
+        lambda top: (1, 1),
+        lambda top: (top, top),  # the widest values: a leading zero byte in DER
+        lambda top: (top >> 1, 0x7F),
+        lambda top: (0x80, top >> 9),
     ],
 )
-def test_valid(alg, rs):
-    r, s = rs(ORDERS[alg])
-    raw = _der_to_raw_signature(signature(integer(r), integer(s)), ORDERS[alg])
-    assert raw == expected(alg, r, s)
-    assert len(raw) == 2 * WIDTHS[alg]
-
-
-def test_widths():
-    assert {alg: (n.bit_length() + 7) // 8 for alg, n in ORDERS.items()} == WIDTHS
+def test_valid(alg, width, rs):
+    r, s = rs((1 << (8 * width)) - 1)
+    raw = _der_to_raw_signature(signature(integer(r), integer(s)), width)
+    assert raw == r.to_bytes(width, "big") + s.to_bytes(width, "big")
+    assert len(raw) == 2 * width
 
 
 ONE = integer(1)
-P256 = ORDERS["ES256"]
+WIDTH = 32
 
 MALFORMED = {
     "empty": b"",
@@ -86,43 +81,46 @@ MALFORMED = {
     "zero r": signature(integer(0), ONE),
     "zero s": signature(ONE, integer(0)),
     "negative r": signature(integer(-1), ONE),
-    "negative s": signature(ONE, integer(-(P256 - 1))),
-    "r equal to n": signature(integer(P256), ONE),
-    "s greater than n": signature(ONE, integer(P256 + 1)),
-    "r wider than the curve": signature(integer(1 << 256), ONE),
+    "negative s": signature(ONE, integer(-(1 << 255))),
+    "r wider than 32 bytes": signature(integer(1 << 256), ONE),
+    "s wider than 32 bytes": signature(ONE, integer((1 << 264) - 1)),
     "empty integer": signature(b"\x02\x00", ONE),
     "zero-padded integer": signature(b"\x02\x02\x00\x01", ONE),
     "zero-padded large integer": signature(
-        b"\x02\x22\x00\x00" + (P256 - 1).to_bytes(32, "big"), ONE
+        b"\x02\x22\x00\x00" + ((1 << 256) - 1).to_bytes(32, "big"), ONE
     ),
     "0xff-padded negative integer": signature(b"\x02\x02\xff\xff", ONE),
     "long-form sequence length": b"\x30\x81\x06" + ONE + ONE,
     "long-form integer length": signature(b"\x02\x81\x01\x01", ONE),
     "indefinite length": b"\x30\x80" + ONE + ONE + b"\x00\x00",
-    "too long to be a P-256 signature": signature(integer(1 << 600), ONE),
+    "longer than any 32-byte signature": signature(integer(1 << 600), ONE),
 }
 
 
 @pytest.mark.parametrize("der", MALFORMED.values(), ids=MALFORMED.keys())
 def test_malformed_rejected(der):
-    with pytest.raises(ValueError, match="ECDSA signature from KMS"):
-        _der_to_raw_signature(der, P256)
+    with pytest.raises(ValueError, match="malformed ECDSA signature"):
+        _der_to_raw_signature(der, WIDTH)
 
 
-@pytest.mark.parametrize("alg", ORDERS)
-def test_out_of_range_rejected_for_each_curve(alg):
-    n = ORDERS[alg]
-    for r, s in [(n, 1), (1, n), (0, 1), (1, -1), (1 << (8 * WIDTHS[alg]), 1)]:
-        with pytest.raises(ValueError, match="ECDSA signature from KMS"):
-            _der_to_raw_signature(signature(integer(r), integer(s)), n)
+@pytest.mark.parametrize(("alg", "width"), WIDTHS.items())
+def test_too_wide_rejected_for_each_width(alg, width):
+    too_wide = 1 << (8 * width)
+    for r, s in [(too_wide, 1), (1, too_wide), (0, 1), (1, -1)]:
+        with pytest.raises(ValueError, match="malformed ECDSA signature"):
+            _der_to_raw_signature(signature(integer(r), integer(s)), width)
 
 
-@pytest.mark.parametrize("alg", ORDERS)
-def test_input_length_is_bounded_before_parsing(alg):
-    n, width = ORDERS[alg], WIDTHS[alg]
-    longest = signature(integer(n - 1), integer(n - 1))
-    assert len(longest) <= 2 * (width + 3) + 3
-    with pytest.raises(ValueError, match="too long"):
-        _der_to_raw_signature(b"\x30" + b"\x00" * (2 * (width + 3) + 3), n)
-    with pytest.raises(ValueError, match="too long"):
-        _der_to_raw_signature(b"\x30" * 100_000, n)
+@pytest.mark.parametrize(("alg", "width"), WIDTHS.items())
+def test_input_length_is_bounded_before_parsing(alg, width, monkeypatch):
+    top = (1 << (8 * width)) - 1
+    assert len(signature(integer(top), integer(top))) <= 2 * width + 9
+
+    def must_not_parse(*args, **kwargs):
+        raise AssertionError("oversized input reached pyasn1")
+
+    monkeypatch.setattr("pyjwt_aws_kms.algorithms.der_decoder.decode", must_not_parse)
+    with pytest.raises(ValueError, match="malformed"):
+        _der_to_raw_signature(b"\x30" + b"\x00" * (2 * width + 9), width)
+    with pytest.raises(ValueError, match="malformed"):
+        _der_to_raw_signature(b"\x30" * 100_000, width)
