@@ -129,8 +129,8 @@ claims = jwt.decode(token, key, algorithms=["RS256"], issuer="https://example.co
 ```
 
 The first verification fetches the public key with `kms:GetPublicKey`. After that, verification is
-local: no AWS request per token. The library checks that the KMS key's usage is `SIGN_VERIFY`, and
-PyJWT checks that the key's family and (for ECDSA) curve match the token's algorithm. A mismatch
+local: no AWS request per token. The library checks that the KMS key's usage is `SIGN_VERIFY` and that KMS reports the requested signing algorithm as
+supported. PyJWT checks that the key's family and (for ECDSA) curve match the token's algorithm. A mismatch
 raises `jwt.InvalidKeyError`.
 
 When verifying, never build a `KMSKey` from the `kid` of an incoming token: the token is untrusted
@@ -171,6 +171,22 @@ from cryptography.hazmat.primitives.serialization import load_der_public_key
 public_key = load_der_public_key(key.public_key().der)
 jwt.decode(token, public_key, algorithms=["RS256"])
 ```
+
+## Migrating from the previous API
+
+The pure-Python signing refactor changes two public interfaces:
+
+- `KMSKey.public_key()` now returns a `KMSPublicKey` containing DER bytes and KMS metadata,
+  regardless of whether cryptography is installed. To obtain the previous cryptography public key
+  object, install the `verify` extra and use
+  `load_der_public_key(key.public_key().der)` from `cryptography.hazmat.primitives.serialization`.
+- If you construct `KMSAlgorithm` directly, its constructor is now
+  `KMSAlgorithm(name, delegate=None)`, where `name` is a JOSE algorithm identifier such as
+  `"RS256"`. The previous constructor accepted the delegate, KMS signing algorithm and optional
+  curve. Most consumers should continue to use `register_algorithms()` instead.
+
+Applications that previously relied on the mandatory cryptography dependency for local verification
+should install `pyjwt-aws-kms[verify]`.
 
 ## Supported algorithms
 
