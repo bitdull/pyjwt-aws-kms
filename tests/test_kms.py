@@ -1,13 +1,21 @@
+"""Unit tests with a fake KMS that really signs, and local verification
+(the [verify] installation: needs cryptography)."""
+
 import hashlib
 
 import jwt
 import pytest
 from botocore.exceptions import ClientError
+from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, ed25519, rsa
+from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
 
 from pyjwt_aws_kms import KMSAlgorithm, KMSKey, register_algorithms
+from pyjwt_aws_kms.algorithms import _SPECS, _der_to_raw_signature
 
 from .fake_kms import FakeKMS
+
+pytestmark = pytest.mark.verify
 
 RSA_KEY = rsa.generate_private_key(public_exponent=65537, key_size=2048)
 
@@ -42,10 +50,15 @@ def make_key(kms: FakeKMS, private_key, **kwargs) -> KMSKey:
 
 @pytest.mark.parametrize(("alg", "new_key", "digest"), CASES, ids=[c[0] for c in CASES])
 def test_round_trip(kms, alg, new_key, digest):
-    key = make_key(kms, new_key())
+    private = new_key()
+    key = make_key(kms, private)
     token = jwt.encode({"sub": "x"}, key, algorithm=alg, headers={"kid": key.key_id})
     assert jwt.get_unverified_header(token)["kid"] == key.key_id
     assert jwt.decode(token, key, algorithms=[alg]) == {"sub": "x"}
+    # Independently: a fresh PyJWS, whose algorithms this library has not wrapped.
+    unwrapped = jwt.PyJWS()
+    assert not isinstance(unwrapped.get_algorithm_by_name(alg), KMSAlgorithm)
+    assert unwrapped.decode(token, private.public_key(), algorithms=[alg])
 
 
 @pytest.mark.parametrize(("alg", "new_key", "digest"), CASES, ids=[c[0] for c in CASES])
@@ -304,3 +317,164 @@ def test_key_identity_is_read_only(kms, attribute, value):
     with pytest.raises(AttributeError):
         setattr(key, attribute, value)
     assert getattr(key, attribute) == original
+
+
+# --- Local verification -----------------------------------------------------
+
+
+@pytest.mark.parametrize(("alg", "new_key", "digest"), CASES, ids=[c[0] for c in CASES])
+def test_repeated_verification_makes_no_kms_calls(kms, alg, new_key, digest):
+    key = make_key(kms, new_key())
+    token = jwt.encode({"sub": "x"}, key, algorithm=alg)
+    for _ in range(3):
+        assert jwt.decode(token, key, algorithms=[alg]) == {"sub": "x"}
+    assert kms.get_public_key_calls == 1
+    assert len(kms.sign_calls) == 1
+
+
+@pytest.mark.parametrize(("alg", "new_key", "digest"), CASES, ids=[c[0] for c in CASES])
+def test_tampered_signature_rejected(kms, alg, new_key, digest):
+    key = make_key(kms, new_key())
+    signing_input, signature = jwt.encode({"sub": "x"}, key, algorithm=alg).rsplit(
+        ".", 1
+    )
+    raw = bytearray(jwt.utils.base64url_decode(signature))
+    raw[len(raw) // 2] ^= 1
+    forged = jwt.utils.base64url_encode(bytes(raw)).decode()
+    with pytest.raises(jwt.InvalidSignatureError):
+        jwt.decode(f"{signing_input}.{forged}", key, algorithms=[alg])
+
+
+@pytest.mark.parametrize(
+    ("alg", "curve", "claimed_key_spec"),
+    [
+        ("ES256", ec.SECP256R1, "ECC_SECG_P256K1"),
+        ("ES256K", ec.SECP256K1, "ECC_NIST_P256"),
+        ("ES384", ec.SECP384R1, "ECC_NIST_P521"),
+    ],
+)
+def test_verify_rejects_key_spec_mismatch(kms, alg, curve, claimed_key_spec):
+    private = ec.generate_private_key(curve())
+    token = jwt.encode({"sub": "x"}, make_key(kms, private), algorithm=alg)
+    key = KMSKey(kms.add_key(private, KeySpec=claimed_key_spec), kms)  # type: ignore[arg-type]
+    with pytest.raises(jwt.InvalidKeyError, match="key spec"):
+        jwt.decode(token, key, algorithms=[alg])
+
+
+def test_public_key_matches_and_is_cached_with_key_info(kms):
+    key = make_key(kms, RSA_KEY)
+    public_key = key.public_key()
+    assert public_key is key.public_key()
+    assert (
+        public_key.public_bytes(
+            serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo
+        )
+        == key.public_key_info().der
+    )
+    assert kms.get_public_key_calls == 1
+
+
+def test_verification_keeps_the_cached_key_after_the_alias_moves(kms):
+    old_private = ec.generate_private_key(ec.SECP256R1())
+    old, new = (
+        kms.add_key(old_private),
+        kms.add_key(ec.generate_private_key(ec.SECP256R1())),
+    )
+    kms.set_alias("alias/jwt", old)
+    verifier = KMSKey("alias/jwt", kms)  # type: ignore[arg-type]
+    old_token = jwt.encode({"sub": "old"}, verifier, algorithm="ES256")
+    assert jwt.decode(old_token, verifier, algorithms=["ES256"]) == {"sub": "old"}
+
+    kms.set_alias("alias/jwt", new)
+    new_token = jwt.encode({"sub": "new"}, KMSKey("alias/jwt", kms), algorithm="ES256")  # type: ignore[arg-type]
+
+    # The existing instance still trusts the old key, and only the old key.
+    assert jwt.decode(old_token, verifier, algorithms=["ES256"]) == {"sub": "old"}
+    with pytest.raises(jwt.InvalidSignatureError):
+        jwt.decode(new_token, verifier, algorithms=["ES256"])
+    # A new instance picks up the move.
+    assert jwt.decode(new_token, KMSKey("alias/jwt", kms), algorithms=["ES256"])  # type: ignore[arg-type]
+    # Signing with ES256 stayed on the key the existing instance checked.
+    assert jwt.decode(
+        jwt.encode({"sub": "x"}, verifier, algorithm="ES256"),
+        old_private.public_key(),
+        algorithms=["ES256"],
+    )
+
+
+def test_ordinary_signing_follows_the_alias_but_verification_does_not(kms):
+    old, new = kms.add_key(RSA_KEY), kms.add_key(rsa.generate_private_key(65537, 2048))
+    kms.set_alias("alias/jwt", old)
+    key = KMSKey("alias/jwt", kms)  # type: ignore[arg-type]
+    key.public_key()
+    kms.set_alias("alias/jwt", new)
+    # Signed by the new key, verified against the cached old one: the hazard the
+    # README describes, and why a key ARN is preferred.
+    token = jwt.encode({"sub": "x"}, key, algorithm="RS256")
+    with pytest.raises(jwt.InvalidSignatureError):
+        jwt.decode(token, key, algorithms=["RS256"])
+
+
+# --- Equivalence with and without cryptography ------------------------------
+
+
+@pytest.mark.parametrize(
+    ("alg", "private"),
+    [
+        ("RS256", RSA_KEY),
+        ("RS512", RSA_KEY),
+        ("EdDSA", ed25519.Ed25519PrivateKey.generate()),
+    ],
+)
+def test_signing_is_the_same_without_a_delegate(kms, alg, private):
+    # These algorithms are deterministic, so whole tokens can be compared.
+    key = make_key(kms, private)
+    with_delegate = jwt.get_algorithm_by_name(alg)
+    assert isinstance(with_delegate, KMSAlgorithm) and with_delegate._delegate
+    signing_input = b"header.payload"
+    assert with_delegate.sign(signing_input, key) == KMSAlgorithm(alg).sign(
+        signing_input, key
+    )
+    assert kms.sign_calls[0] == kms.sign_calls[1]
+
+
+# --- Checks against cryptography as an independent reference ---------------
+
+
+@pytest.mark.parametrize(
+    ("alg", "curve"),
+    [
+        ("ES256", ec.SECP256R1),
+        ("ES384", ec.SECP384R1),
+        ("ES512", ec.SECP521R1),
+        ("ES256K", ec.SECP256K1),
+    ],
+)
+def test_curve_orders(alg, curve):
+    # A private value must lie in [1, n - 1], so this pins n exactly.
+    n = _SPECS[alg].ec_order
+    assert n is not None
+    ec.derive_private_key(n - 1, curve())
+    with pytest.raises(ValueError):
+        ec.derive_private_key(n, curve())
+
+
+@pytest.mark.parametrize(
+    ("alg", "curve", "hash_alg"),
+    [
+        ("ES256", ec.SECP256R1, hashes.SHA256),
+        ("ES384", ec.SECP384R1, hashes.SHA384),
+        ("ES512", ec.SECP521R1, hashes.SHA512),
+        ("ES256K", ec.SECP256K1, hashes.SHA256),
+    ],
+)
+def test_der_conversion_matches_cryptography(alg, curve, hash_alg):
+    private = ec.generate_private_key(curve())
+    order = _SPECS[alg].ec_order
+    assert order is not None
+    width = (curve.key_size + 7) // 8
+    for i in range(50):
+        der = private.sign(b"message %d" % i, ec.ECDSA(hash_alg()))
+        r, s = decode_dss_signature(der)
+        raw = _der_to_raw_signature(der, order)
+        assert raw == r.to_bytes(width, "big") + s.to_bytes(width, "big")

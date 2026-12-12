@@ -55,9 +55,15 @@ _SPECS: dict[str, _Spec] = {
     "PS256": _Spec("RSASSA_PSS_SHA_256", "sha256", _RSA),
     "PS384": _Spec("RSASSA_PSS_SHA_384", "sha384", _RSA),
     "PS512": _Spec("RSASSA_PSS_SHA_512", "sha512", _RSA),
-    "ES256": _Spec("ECDSA_SHA_256", "sha256", frozenset({"ECC_NIST_P256"}), _P256_ORDER),
-    "ES384": _Spec("ECDSA_SHA_384", "sha384", frozenset({"ECC_NIST_P384"}), _P384_ORDER),
-    "ES512": _Spec("ECDSA_SHA_512", "sha512", frozenset({"ECC_NIST_P521"}), _P521_ORDER),
+    "ES256": _Spec(
+        "ECDSA_SHA_256", "sha256", frozenset({"ECC_NIST_P256"}), _P256_ORDER
+    ),
+    "ES384": _Spec(
+        "ECDSA_SHA_384", "sha384", frozenset({"ECC_NIST_P384"}), _P384_ORDER
+    ),
+    "ES512": _Spec(
+        "ECDSA_SHA_512", "sha512", frozenset({"ECC_NIST_P521"}), _P521_ORDER
+    ),
     "ES256K": _Spec(
         "ECDSA_SHA_256", "sha256", frozenset({"ECC_SECG_P256K1"}), _SECP256K1_ORDER
     ),
