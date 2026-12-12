@@ -314,6 +314,30 @@ def test_rejected_metadata_is_not_cached(kms):
     assert kms.get_public_key_calls == 2
 
 
+def test_signing_algorithm_not_allowed_by_kms_rejected(kms):
+    key = KMSKey(
+        kms.add_key(RSA_KEY, SigningAlgorithms=["RSASSA_PKCS1_V1_5_SHA_256"]),
+        kms,  # type: ignore[arg-type]
+    )
+    signer = make_key(kms, RSA_KEY)
+    token = jwt.encode({"sub": "x"}, signer, algorithm="PS256")
+    with pytest.raises(jwt.InvalidKeyError, match="RSASSA_PSS_SHA_256"):
+        jwt.decode(token, key, algorithms=["PS256"])
+    token = jwt.encode({"sub": "x"}, signer, algorithm="RS256")
+    assert jwt.decode(token, key, algorithms=["RS256"]) == {"sub": "x"}
+
+
+@pytest.mark.parametrize("allowed", [None, []])
+def test_missing_signing_algorithms_rejected(kms, allowed):
+    key = KMSKey(
+        kms.add_key(RSA_KEY, SigningAlgorithms=allowed),
+        kms,  # type: ignore[arg-type]
+    )
+    token = jwt.encode({"sub": "x"}, make_key(kms, RSA_KEY), algorithm="RS256")
+    with pytest.raises(jwt.InvalidKeyError, match="RSASSA_PKCS1_V1_5_SHA_256"):
+        jwt.decode(token, key, algorithms=["RS256"])
+
+
 def test_signing_algorithms_reported(kms):
     key = make_key(kms, ec.generate_private_key(ec.SECP384R1()))
     assert key.signing_algorithms() == ("ECDSA_SHA_384",)
