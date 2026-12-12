@@ -15,9 +15,8 @@ if TYPE_CHECKING:
 
 _SIGN_VERIFY = "SIGN_VERIFY"
 
-# Signing with a KMSKey never needs cryptography; verifying, or using an ordinary key, does.
 _NEEDS_CRYPTOGRAPHY = (
-    "this needs the cryptography package, which is not installed. "
+    "needs the cryptography package (signing with a KMSKey does not). "
     "Install it with: pip install 'pyjwt-aws-kms[verify]'"
 )
 
@@ -124,7 +123,7 @@ class KMSKey:
                 load_der_public_key,
             )
         except ImportError as e:
-            raise ImportError(f"KMSKey.public_key(): {_NEEDS_CRYPTOGRAPHY}") from e
+            raise ImportError(f"KMSKey.public_key() {_NEEDS_CRYPTOGRAPHY}") from e
         info = self.public_key_info()
         if self._public_key is None:
             # Derived from the one cached PublicKeyInfo, so a race only repeats work.

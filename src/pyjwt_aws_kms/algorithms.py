@@ -131,7 +131,10 @@ class KMSAlgorithm(Algorithm):
 
     def _require_delegate(self) -> Algorithm:
         if self._delegate is None:
-            raise ImportError(f"{self._name}: {_NEEDS_CRYPTOGRAPHY}")
+            raise ImportError(
+                f"{self._name} verification, or use with a key that isn't a KMSKey, "
+                f"{_NEEDS_CRYPTOGRAPHY}"
+            )
         return self._delegate
 
     def _checked_info(self, key: KMSKey) -> PublicKeyInfo:
