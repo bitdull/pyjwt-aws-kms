@@ -1,7 +1,7 @@
 [project]
 name = "pyjwt-aws-kms"
 version = "0.3.0"
-description = "Sign JWTs with PyJWT using asymmetric keys held in AWS KMS"
+description = "Sign JWTs with PyJWT using asymmetric keys in AWS KMS, without native dependencies"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
@@ -9,9 +9,18 @@ authors = [
     { name = "Neil Smith", email = "neil@nsmith.net" }
 ]
 requires-python = ">=3.12"
+# Pure Python only: signing must not need cryptography or any other native extension.
 dependencies = [
     "boto3>=1.44.6",
-    "pyjwt[crypto]>=2.15.1",
+    # <3: register_algorithms() relies on PyJWT's private algorithm registry.
+    "pyjwt>=2.15.1,<3",
+    "pyasn1>=0.6.5",
+]
+
+[project.optional-dependencies]
+# Local verification, through PyJWT's own algorithms (which need cryptography).
+verify = [
+    "pyjwt[crypto]>=2.15.1,<3",
 ]
 
 [project.urls]
@@ -26,17 +35,25 @@ build-backend = "hatchling.build"
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 markers = [
-    "integration: needs Local KMS running (run-local-kms.sh); skipped if unreachable",
+    "integration: needs Local KMS running (run-local-kms.sh); skipped if unreachable unless REQUIRE_KMS=true",
+    "verify: needs cryptography (the [verify] extra)",
 ]
 
 [tool.coverage.run]
 source = ["pyjwt_aws_kms"]
 
 [dependency-groups]
-dev = [
-    "boto3-stubs[kms]>=1.44.6",
-    "mypy>=2.4.1",
+# What the tests need in the core (no cryptography) environment.
+test = [
     "pytest>=9.2.0",
     "pytest-cov>=7.1.0",
+]
+dev = [
+    {include-group = "test"},
+    # The [verify] extra, so `uv run pytest` runs every test.
+    "pyjwt[crypto]>=2.15.1",
+    "boto3-stubs[kms]>=1.44.6",
+    "mypy>=2.4.1",
     "ruff>=0.17.5",
+    "types-pyasn1>=0.6.0",
 ]

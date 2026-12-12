@@ -1,4 +1,4 @@
 from .algorithms import KMSAlgorithm, register_algorithms
-from .key import KMSKey
+from .key import KMSKey, PublicKeyInfo
 
-__all__ = ["KMSAlgorithm", "KMSKey", "register_algorithms"]
+__all__ = ["KMSAlgorithm", "KMSKey", "PublicKeyInfo", "register_algorithms"]
