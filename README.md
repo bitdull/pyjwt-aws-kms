@@ -69,24 +69,20 @@ provider SDKs may introduce native dependencies; consult the provider guide.
 
 ## Usage
 
-Register the KMS algorithms once at application start-up:
-
-```python
-from pyjwt_kms import register_kms_algorithms
-
-register_kms_algorithms()
-```
-
-Choose one of the three provider keys below, importing only the provider you
-intend to use. Everything after key creation is ordinary PyJWT:
+Register the KMS algorithms once at application start-up. Choose one of the
+three provider keys below, importing only the provider you intend to use.
+Everything after key creation is ordinary PyJWT:
 
 ```python
 from datetime import UTC, datetime, timedelta
 
 import jwt
+from pyjwt_kms import register_kms_algorithms
 from pyjwt_kms.providers.aws import AwsKmsKey
 from pyjwt_kms.providers.gcp import GcpKmsKey
 from pyjwt_kms.providers.azure import AzureKmsKey
+
+register_kms_algorithms()
 
 # Choose one of these three alternatives:
 key = AwsKmsKey("alias/jwt-signing")
