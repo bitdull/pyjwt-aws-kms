@@ -1,7 +1,7 @@
 [project]
-name = "pyjwt-aws-kms"
-version = "1.0.0"
-description = "Sign JWTs with PyJWT using asymmetric keys in AWS KMS, without native dependencies"
+name = "pyjwt-kms"
+version = "2.0.0"
+description = "Sign JWTs with PyJWT using asymmetric keys in cloud KMS services"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
@@ -26,22 +26,32 @@ classifiers = [
 ]
 # Pure Python only: signing must not need cryptography or any other native extension.
 dependencies = [
-    "boto3>=1.44.6",
-    # <3: register_aws_kms_algorithms() relies on PyJWT's private algorithm registry.
+    # <3: register_kms_algorithms() relies on PyJWT's private algorithm registry.
     "pyjwt>=2.15.1,<3",
     "pyasn1>=0.6.5",
 ]
 
 [project.optional-dependencies]
+aws = ["boto3>=1.44.6"]
+# 2.13.0: oldest that imports on Python 3.12 (earlier releases need pkg_resources/distutils).
+gcp = ["google-cloud-kms>=2.13.0"]
+azure = [
+    # 4.7.0: verifies that the auth challenge's resource matches the vault URL
+    # (verify_challenge_resource), so a token is not sent to a host that is not the vault.
+    "azure-keyvault-keys>=4.7.0",
+    # 1.16.1: fixes CVE-2024-35255 (elevation of privilege).
+    "azure-identity>=1.16.1",
+]
+all = ["pyjwt-kms[aws,gcp,azure,verify]"]
 # Local verification, through PyJWT's own algorithms (which need cryptography).
 verify = [
     "pyjwt[crypto]>=2.15.1,<3",
 ]
 
 [project.urls]
-Homepage = "https://github.com/bitdull/pyjwt-aws-kms"
-Repository = "https://github.com/bitdull/pyjwt-aws-kms"
-Issues = "https://github.com/bitdull/pyjwt-aws-kms/issues"
+Homepage = "https://github.com/bitdull/pyjwt-kms"
+Repository = "https://github.com/bitdull/pyjwt-kms"
+Issues = "https://github.com/bitdull/pyjwt-kms/issues"
 
 [build-system]
 requires = ["hatchling"]
@@ -50,12 +60,15 @@ build-backend = "hatchling.build"
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 markers = [
-    "integration: needs Local KMS running (run-local-kms.sh); skipped if unreachable unless REQUIRE_KMS=true",
+    "integration: needs Local KMS running; skipped if unreachable unless REQUIRE_KMS=true",
     "verify: needs cryptography (the [verify] extra)",
 ]
 
 [tool.coverage.run]
-source = ["pyjwt_aws_kms"]
+source = ["pyjwt_kms"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/pyjwt_kms"]
 
 [dependency-groups]
 # What the tests need in the core (no cryptography) environment.
@@ -65,6 +78,7 @@ test = [
 ]
 dev = [
     {include-group = "test"},
+    "boto3>=1.44.6",
     # The [verify] extra, so `uv run pytest` runs every test.
     "pyjwt[crypto]>=2.15.1",
     "boto3-stubs[kms]>=1.44.6",

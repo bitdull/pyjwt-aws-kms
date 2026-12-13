@@ -8,7 +8,8 @@ from __future__ import annotations
 
 import pytest
 
-from pyjwt_aws_kms.algorithms import _SPECS, _der_to_raw_signature
+from pyjwt_kms.encoding import _der_to_raw_signature
+from pyjwt_kms.specs import ECDSA_WIDTHS
 
 WIDTHS = {"ES256": 32, "ES384": 48, "ES512": 66, "ES256K": 32}
 
@@ -36,7 +37,7 @@ def signature(*parts: bytes) -> bytes:
 
 
 def test_widths():
-    assert {alg: _SPECS[alg].signature_width for alg in WIDTHS} == WIDTHS
+    assert {alg: ECDSA_WIDTHS[alg] for alg in WIDTHS} == WIDTHS
 
 
 @pytest.mark.parametrize(("alg", "width"), WIDTHS.items())
@@ -119,7 +120,7 @@ def test_input_length_is_bounded_before_parsing(alg, width, monkeypatch):
     def must_not_parse(*args, **kwargs):
         raise AssertionError("oversized input reached pyasn1")
 
-    monkeypatch.setattr("pyjwt_aws_kms.algorithms.der_decoder.decode", must_not_parse)
+    monkeypatch.setattr("pyjwt_kms.encoding.der_decoder.decode", must_not_parse)
     with pytest.raises(ValueError, match="malformed"):
         _der_to_raw_signature(b"\x30" + b"\x00" * (2 * width + 9), width)
     with pytest.raises(ValueError, match="malformed"):

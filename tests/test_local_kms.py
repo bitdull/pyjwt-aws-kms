@@ -1,6 +1,6 @@
 """Functional tests against a running Local KMS (the keys are seeded into its image).
 
-Start it with ``./run-local-kms.sh``. Override the endpoint with LOCAL_KMS_ENDPOINT.
+Start Local KMS before running these tests. Override the endpoint with LOCAL_KMS_ENDPOINT.
 The tests are skipped when nothing is listening, unless REQUIRE_KMS=true (as in
 CI), which makes them fail instead.
 
@@ -33,7 +33,8 @@ from botocore.exceptions import (
 from pyasn1.codec.der import encoder
 from pyasn1.type import univ
 
-from pyjwt_aws_kms import KMSKey, register_aws_kms_algorithms
+from pyjwt_kms import register_kms_algorithms
+from pyjwt_kms.providers.aws import AwsKmsKey
 
 pytestmark = pytest.mark.integration
 
@@ -87,7 +88,7 @@ def client():
     try:
         kms.describe_key(KeyId=CASES["ES256"])
     except EndpointConnectionError:
-        unavailable(f"Local KMS not reachable at {ENDPOINT} (run run-local-kms.sh)")
+        unavailable(f"Local KMS not reachable at {ENDPOINT}")
     except NoCredentialsError:
         unavailable("REAL_KMS set but no AWS credentials were found")
     return kms
@@ -95,7 +96,7 @@ def client():
 
 @pytest.fixture(autouse=True)
 def _registered():
-    register_aws_kms_algorithms()
+    register_kms_algorithms()
 
 
 SIGNING_ALGORITHMS = {
@@ -142,7 +143,7 @@ def kms_verifies(client, key_id: str, alg: str, token: str) -> bool:
 @pytest.mark.parametrize("alg", CASES)
 def test_signature_accepted_by_kms_verify(client, alg):
     token = jwt.encode(
-        {"sub": "functional-test"}, KMSKey(CASES[alg], client), algorithm=alg
+        {"sub": "functional-test"}, AwsKmsKey(CASES[alg], client), algorithm=alg
     )
     assert kms_verifies(client, CASES[alg], alg, token)
     # And the check is meaningful: a different message is rejected.
@@ -156,7 +157,7 @@ def test_signature_accepted_by_kms_verify(client, alg):
 def test_sign_and_verify(client, alg):
     from cryptography.hazmat.primitives.serialization import load_der_public_key
 
-    key = KMSKey(CASES[alg], client)
+    key = AwsKmsKey(CASES[alg], client)
     payload = {"sub": "functional-test", "alg": alg}
 
     token = jwt.encode(payload, key, algorithm=alg)
@@ -173,14 +174,14 @@ def test_sign_and_verify(client, alg):
 @pytest.mark.parametrize("alg", [a for a in CASES if a != "EdDSA"])
 def test_large_payload_is_signed_via_digest(client, alg):
     """Over KMS's 4096-byte RAW limit, so only works because we send a digest."""
-    key = KMSKey(CASES[alg], client)
+    key = AwsKmsKey(CASES[alg], client)
     payload = {"blob": "x" * 10_000}
     token = jwt.encode(payload, key, algorithm=alg)
     assert jwt.decode(token, key, algorithms=[alg]) == payload
 
 
 def test_eddsa_oversize_payload_rejected(client):
-    key = KMSKey(CASES["EdDSA"], client)
+    key = AwsKmsKey(CASES["EdDSA"], client)
     with pytest.raises(ValueError, match="at most 4096"):
         jwt.encode({"blob": "x" * 10_000}, key, algorithm="EdDSA")
 
@@ -190,7 +191,7 @@ def test_eddsa_oversize_payload_rejected(client):
     [("ES256", "ES256K"), ("ES256K", "ES256")],
 )
 def test_es256_and_es256k_mix_up_rejected_before_signing(client, alg, key_alg):
-    key = KMSKey(CASES[key_alg], client)
+    key = AwsKmsKey(CASES[key_alg], client)
     with pytest.raises(jwt.InvalidKeyError):
         jwt.encode({"sub": "x"}, key, algorithm=alg)
 
@@ -211,14 +212,14 @@ def test_es256_and_es256k_mix_up_rejected_before_signing(client, alg, key_alg):
 )
 def test_other_mismatches_are_rejected_by_kms(client, alg, key_alg):
     """With the curve check off, KMS itself must refuse to sign."""
-    key = KMSKey(CASES[key_alg], client, check_curve_on_sign=False)
+    key = AwsKmsKey(CASES[key_alg], client, check_curve_on_sign=False)
     with pytest.raises(ClientError):
         jwt.encode({"sub": "x"}, key, algorithm=alg)
 
 
 @pytest.mark.verify
 def test_tampered_token_rejected(client):
-    key = KMSKey(CASES["ES256"], client)
+    key = AwsKmsKey(CASES["ES256"], client)
     token = jwt.encode({"sub": "x"}, key, algorithm="ES256")
     header, _, signature = token.split(".")
     forged = jwt.utils.base64url_encode(b'{"sub":"evil"}').decode()
@@ -230,8 +231,8 @@ def test_tampered_token_rejected(client):
 def test_key_resolved_by_alias_and_by_key_id_agree(client):
     alias = CASES["ES256"]
     key_id = client.describe_key(KeyId=alias)["KeyMetadata"]["KeyId"]
-    token = jwt.encode({"sub": "x"}, KMSKey(alias, client), algorithm="ES256")
-    assert jwt.decode(token, KMSKey(key_id, client), algorithms=["ES256"]) == {
+    token = jwt.encode({"sub": "x"}, AwsKmsKey(alias, client), algorithm="ES256")
+    assert jwt.decode(token, AwsKmsKey(key_id, client), algorithms=["ES256"]) == {
         "sub": "x"
     }
 
@@ -251,9 +252,9 @@ def test_key_without_sign_verify_usage_rejected(client, alg, alias):
         if e.response["Error"]["Code"] == "NotFoundException":
             pytest.skip(f"{alias} does not exist")
         raise
-    token = jwt.encode({"sub": "x"}, KMSKey(CASES[alg], client), algorithm=alg)
+    token = jwt.encode({"sub": "x"}, AwsKmsKey(CASES[alg], client), algorithm=alg)
     with pytest.raises(jwt.InvalidKeyError, match="SIGN_VERIFY"):
-        jwt.decode(token, KMSKey(alias, client), algorithms=[alg])
+        jwt.decode(token, AwsKmsKey(alias, client), algorithms=[alg])
 
 
 @local_kms_only
@@ -269,7 +270,7 @@ def test_alias_moved_between_key_lookup_and_signing(client):
     rsa_alias = f"alias/test-{uuid.uuid4()}"
     client.create_alias(AliasName=ec_alias, TargetKeyId=p256)
     client.create_alias(AliasName=rsa_alias, TargetKeyId=rsa_old)
-    ec_key, rsa_key = KMSKey(ec_alias, client), KMSKey(rsa_alias, client)
+    ec_key, rsa_key = AwsKmsKey(ec_alias, client), AwsKmsKey(rsa_alias, client)
     ec_key.public_key()
     rsa_key.public_key()
 
@@ -281,7 +282,7 @@ def test_alias_moved_between_key_lookup_and_signing(client):
     assert kms_verifies(client, p256, "ES256", token)
     # ...where following the alias would have signed with a secp256k1 key.
     with pytest.raises(jwt.InvalidKeyError):
-        jwt.encode({"sub": "x"}, KMSKey(ec_alias, client), algorithm="ES256")
+        jwt.encode({"sub": "x"}, AwsKmsKey(ec_alias, client), algorithm="ES256")
 
     # RS256 depends on nothing cached, so it follows the alias.
     token = jwt.encode({"sub": "x"}, rsa_key, algorithm="RS256")

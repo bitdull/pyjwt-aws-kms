@@ -2,7 +2,7 @@
 
 They run in both environments, so signing is shown to behave the same whether or
 not cryptography is installed. CI also runs them from the built wheel with no
-cryptography present (PYJWT_AWS_KMS_CORE_TESTS=true).
+cryptography present (PYJWT_KMS_CORE_TESTS=true).
 """
 
 from __future__ import annotations
@@ -21,17 +21,16 @@ from jwt.algorithms import has_crypto
 from pyasn1.codec.der import encoder
 from pyasn1.type import univ
 
-from pyjwt_aws_kms import (
-    KMSAlgorithm,
-    KMSKey,
-    KMSPublicKey,
-    register_aws_kms_algorithms,
+from pyjwt_kms import KmsAlgorithm, register_kms_algorithms
+from pyjwt_kms.providers.aws import (
+    _SPECS,
+    AwsKmsKey,
+    AwsPublicKey,
 )
-from pyjwt_aws_kms.algorithms import _SPECS
 
 from .stub_kms import StubKMS
 
-CORE_ENV = os.environ.get("PYJWT_AWS_KMS_CORE_TESTS", "").lower() in ("1", "true")
+CORE_ENV = os.environ.get("PYJWT_KMS_CORE_TESTS", "").lower() in ("1", "true")
 
 # JWT alg -> (KMS key spec, hashlib name or None for RAW, r/s width or None)
 CASES = {
@@ -77,7 +76,7 @@ def signing_input_and_signature(token: str) -> tuple[bytes, bytes]:
 
 @pytest.fixture(autouse=True)
 def _registered():
-    register_aws_kms_algorithms()
+    register_kms_algorithms()
 
 
 @pytest.fixture
@@ -85,9 +84,9 @@ def kms() -> StubKMS:
     return StubKMS()
 
 
-def make_key(kms: StubKMS, key_spec: str, signature: bytes = b"", **kwargs) -> KMSKey:
+def make_key(kms: StubKMS, key_spec: str, signature: bytes = b"", **kwargs) -> AwsKmsKey:
     metadata = kwargs.pop("metadata", {})
-    return KMSKey(kms.add_key(key_spec, signature, **metadata), kms, **kwargs)  # type: ignore[arg-type]
+    return AwsKmsKey(kms.add_key(key_spec, signature, **metadata), kms, **kwargs)  # type: ignore[arg-type]
 
 
 @pytest.mark.skipif(not CORE_ENV, reason="only in the core (no cryptography) job")
@@ -153,7 +152,7 @@ def test_large_payload_is_hashed_locally(kms):
 
 def test_eddsa_raw_message_limit(kms):
     key = make_key(kms, "ECC_NIST_EDWARDS25519")
-    algorithm = KMSAlgorithm("EdDSA")
+    algorithm = KmsAlgorithm("EdDSA")
     algorithm.sign(b"x" * 4096, key)
     with pytest.raises(ValueError, match="at most 4096 bytes in KMS; got 4097"):
         algorithm.sign(b"x" * 4097, key)
@@ -248,9 +247,10 @@ def test_rejected_metadata_is_not_cached(kms):
 def test_public_key(kms):
     key_id = kms.add_key("ECC_NIST_P384")
     kms.set_alias("alias/a", key_id)
-    key = KMSKey("alias/a", kms)  # type: ignore[arg-type]
+    key = AwsKmsKey("alias/a", kms)  # type: ignore[arg-type]
     info = key.public_key()
-    assert info == KMSPublicKey(
+    assert info == AwsPublicKey(
+        algorithms=("ES384",),
         key_arn=kms.arn(key_id),
         der=f"public key of {key_id}".encode(),
         key_spec="ECC_NIST_P384",
@@ -266,7 +266,7 @@ def test_public_key(kms):
 def test_ordinary_signing_follows_a_moved_alias(kms):
     old, new = kms.add_key("RSA_2048"), kms.add_key("RSA_2048")
     kms.set_alias("alias/signing", old)
-    key = KMSKey("alias/signing", kms)  # type: ignore[arg-type]
+    key = AwsKmsKey("alias/signing", kms)  # type: ignore[arg-type]
     key.public_key()  # cached, but plain signing doesn't depend on it
 
     kms.set_alias("alias/signing", new)
@@ -282,7 +282,7 @@ def test_key_dependent_signing_stays_on_the_checked_key(kms):
     # The alias then moves to a secp256k1 key, which KMS would sign ES256 with.
     other = kms.add_key("ECC_SECG_P256K1", der_signature(2, 2))
     kms.set_alias("alias/signing", checked)
-    key = KMSKey("alias/signing", kms)  # type: ignore[arg-type]
+    key = AwsKmsKey("alias/signing", kms)  # type: ignore[arg-type]
 
     key.public_key()
     kms.set_alias("alias/signing", other)
@@ -291,21 +291,21 @@ def test_key_dependent_signing_stays_on_the_checked_key(kms):
     assert kms.sign_calls[0]["KeyId"] == kms.arn(checked)
     assert signing_input_and_signature(token)[1] == (1).to_bytes(32, "big") * 2
 
-    # A new KMSKey sees where the alias points now, and refuses it for ES256.
+    # A new AwsKmsKey sees where the alias points now, and refuses it for ES256.
     with pytest.raises(jwt.InvalidKeyError, match="ECC_SECG_P256K1"):
-        jwt.encode({"sub": "x"}, KMSKey("alias/signing", kms), algorithm="ES256")  # type: ignore[arg-type]
+        jwt.encode({"sub": "x"}, AwsKmsKey("alias/signing", kms), algorithm="ES256")  # type: ignore[arg-type]
 
 
 def test_new_key_instance_fetches_current_key_info(kms):
     old, new = kms.add_key("ECC_NIST_P256"), kms.add_key("ECC_NIST_P256")
     kms.set_alias("alias/signing", old)
-    assert KMSKey("alias/signing", kms).public_key().key_arn == kms.arn(old)  # type: ignore[arg-type]
+    assert AwsKmsKey("alias/signing", kms).public_key().key_arn == kms.arn(old)  # type: ignore[arg-type]
     kms.set_alias("alias/signing", new)
-    assert KMSKey("alias/signing", kms).public_key().key_arn == kms.arn(new)  # type: ignore[arg-type]
+    assert AwsKmsKey("alias/signing", kms).public_key().key_arn == kms.arn(new)  # type: ignore[arg-type]
 
 
 def test_cached_public_key_is_returned_without_the_lock(kms):
-    key = KMSKey(kms.add_key("ECC_NIST_P256"), kms)  # type: ignore[arg-type]
+    key = AwsKmsKey(kms.add_key("ECC_NIST_P256"), kms)  # type: ignore[arg-type]
     cached = key.public_key()
     # A held lock would block a call that took it; the cached path must not.
     with key._lock:
@@ -316,7 +316,7 @@ def test_cached_public_key_is_returned_without_the_lock(kms):
 def test_concurrent_first_use_fetches_once_and_agrees(kms):
     first, second = kms.add_key("ECC_NIST_P256"), kms.add_key("ECC_NIST_P256")
     kms.set_alias("alias/signing", first)
-    key = KMSKey("alias/signing", kms)  # type: ignore[arg-type]
+    key = AwsKmsKey("alias/signing", kms)  # type: ignore[arg-type]
 
     def slow_fetch() -> None:
         # Move the alias mid-fetch: a second fetch would see a different key.
@@ -324,7 +324,7 @@ def test_concurrent_first_use_fetches_once_and_agrees(kms):
         kms.set_alias("alias/signing", second)
 
     kms.on_get_public_key = slow_fetch
-    results: list[KMSPublicKey] = []
+    results: list[AwsPublicKey] = []
     threads = [
         threading.Thread(target=lambda: results.append(key.public_key()))
         for _ in range(8)
@@ -344,8 +344,8 @@ def test_concurrent_first_use_fetches_once_and_agrees(kms):
 
 def test_verify_without_delegate_raises_import_error(kms):
     key = make_key(kms, "ECC_NIST_P256")
-    algorithm = KMSAlgorithm("ES256")
-    with pytest.raises(ImportError, match=r"pyjwt-aws-kms\[verify\]"):
+    algorithm = KmsAlgorithm("ES256")
+    with pytest.raises(ImportError, match=r"pyjwt-kms\[verify\]"):
         algorithm.verify(b"msg", key, b"sig")
     # Fails before asking KMS for anything: there is no remote fallback.
     assert kms.get_public_key_calls == 0
@@ -364,8 +364,8 @@ def test_verify_without_delegate_raises_import_error(kms):
     ],
 )
 def test_ordinary_keys_without_delegate_raise_import_error(call):
-    with pytest.raises(ImportError, match=r"pyjwt-aws-kms\[verify\]"):
-        call(KMSAlgorithm("ES256"))
+    with pytest.raises(ImportError, match=r"pyjwt-kms\[verify\]"):
+        call(KmsAlgorithm("ES256"))
 
 
 def test_public_key_and_key_dependent_signing_need_no_cryptography(kms, monkeypatch):
@@ -385,7 +385,7 @@ def test_public_key_and_key_dependent_signing_need_no_cryptography(kms, monkeypa
 def test_decode_without_cryptography_raises_import_error(kms):
     key = make_key(kms, "ECC_NIST_P256", der_signature(1, 1))
     token = jwt.encode({"sub": "x"}, key, algorithm="ES256")
-    with pytest.raises(ImportError, match=r"pyjwt-aws-kms\[verify\]"):
+    with pytest.raises(ImportError, match=r"pyjwt-kms\[verify\]"):
         jwt.decode(token, key, algorithms=["ES256"])
 
 
@@ -401,8 +401,7 @@ def test_register_covers_every_algorithm():
     assert set(_SPECS) == set(CASES)
     for name in CASES:
         algorithm = jwt.get_algorithm_by_name(name)
-        assert isinstance(algorithm, KMSAlgorithm)
-        assert algorithm.signing_algorithm == SIGNING_ALGORITHMS[name]
+        assert isinstance(algorithm, KmsAlgorithm)
         # PyJWT has its own algorithm to delegate to only with cryptography.
         assert (algorithm._delegate is not None) == has_crypto
 
@@ -410,12 +409,12 @@ def test_register_covers_every_algorithm():
 def test_register_is_idempotent():
     before = {n: jwt.get_algorithm_by_name(n) for n in CASES}
     names = set(jwt.api_jws._jws_global_obj.get_algorithms())
-    register_aws_kms_algorithms()
-    register_aws_kms_algorithms()
+    register_kms_algorithms()
+    register_kms_algorithms()
     for name in CASES:
         algorithm = jwt.get_algorithm_by_name(name)
-        assert isinstance(algorithm, KMSAlgorithm)
-        assert not isinstance(algorithm._delegate, KMSAlgorithm)
+        assert isinstance(algorithm, KmsAlgorithm)
+        assert not isinstance(algorithm._delegate, KmsAlgorithm)
         assert algorithm is before[name]
     assert set(jwt.api_jws._jws_global_obj.get_algorithms()) == names
 
@@ -423,19 +422,19 @@ def test_register_is_idempotent():
 def test_register_leaves_unrelated_algorithms_alone():
     jws = jwt.PyJWS()
     before = {name: jws.get_algorithm_by_name(name) for name in UNRELATED}
-    register_aws_kms_algorithms(jws)
-    register_aws_kms_algorithms()
+    register_kms_algorithms(jws)
+    register_kms_algorithms()
     for name, algorithm in before.items():
         assert jws.get_algorithm_by_name(name) is algorithm
-        assert not isinstance(jwt.get_algorithm_by_name(name), KMSAlgorithm)
+        assert not isinstance(jwt.get_algorithm_by_name(name), KmsAlgorithm)
 
 
 def test_register_on_restricted_instance_registers_only_enabled_names(kms):
     jws = jwt.PyJWS(algorithms=["ES256", "HS256"])
-    register_aws_kms_algorithms(jws)
-    register_aws_kms_algorithms(jws)
+    register_kms_algorithms(jws)
+    register_kms_algorithms(jws)
     assert sorted(jws.get_algorithms()) == ["ES256", "HS256"]
-    assert isinstance(jws.get_algorithm_by_name("ES256"), KMSAlgorithm)
+    assert isinstance(jws.get_algorithm_by_name("ES256"), KmsAlgorithm)
     with pytest.raises(NotImplementedError):
         jws.get_algorithm_by_name("ES384")
     key = make_key(kms, "ECC_NIST_P256", der_signature(1, 1))
@@ -444,7 +443,7 @@ def test_register_on_restricted_instance_registers_only_enabled_names(kms):
 
 def test_register_does_not_widen_an_instance_without_asymmetric_algorithms():
     jws = jwt.PyJWS(algorithms=["HS256"])
-    register_aws_kms_algorithms(jws)
+    register_kms_algorithms(jws)
     assert jws.get_algorithms() == ["HS256"]
     for name in CASES:
         with pytest.raises(NotImplementedError):
@@ -453,7 +452,7 @@ def test_register_does_not_widen_an_instance_without_asymmetric_algorithms():
 
 def test_register_on_default_instance():
     jws = jwt.PyJWS()
-    register_aws_kms_algorithms(jws)
+    register_kms_algorithms(jws)
     names = set(jws.get_algorithms())
     # PyJWS() enables PyJWT's defaults, which include asymmetric algorithms only
     # with cryptography. Without it, list them: PyJWS(algorithms=[...]).
@@ -467,8 +466,8 @@ def test_global_registry_without_cryptography(monkeypatch):
     # Stand-in for PyJWT's global registry when cryptography is absent.
     jws = jwt.PyJWS(algorithms=UNRELATED)
     monkeypatch.setattr(jwt.api_jws, "_jws_global_obj", jws)
-    monkeypatch.setattr("pyjwt_aws_kms.algorithms.has_crypto", False)
-    register_aws_kms_algorithms()
+    monkeypatch.setattr("pyjwt_kms.algorithms.has_crypto", False)
+    register_kms_algorithms()
     assert set(jws.get_algorithms()) == set(UNRELATED) | set(CASES)
     for name in CASES:
         assert jws.get_algorithm_by_name(name)._delegate is None  # type: ignore[attr-defined]
@@ -478,8 +477,8 @@ def test_global_registry_does_not_restore_unregistered_algorithms(monkeypatch):
     jws = jwt.PyJWS(algorithms=UNRELATED)
     monkeypatch.setattr(jwt.api_jws, "_jws_global_obj", jws)
     # With cryptography, a name missing from the global registry was removed on purpose.
-    monkeypatch.setattr("pyjwt_aws_kms.algorithms.has_crypto", True)
-    register_aws_kms_algorithms()
+    monkeypatch.setattr("pyjwt_kms.algorithms.has_crypto", True)
+    register_kms_algorithms()
     assert set(jws.get_algorithms()) == set(UNRELATED)
 
 
@@ -489,11 +488,11 @@ def test_key_identity_is_read_only(kms):
         key.key_id = "alias/other"  # type: ignore[misc]
     with pytest.raises(AttributeError):
         key.check_curve_on_sign = False  # type: ignore[misc]
-    assert repr(key) == "KMSKey(key_id='key-0')"
+    assert repr(key) == "AwsKmsKey(key_id='key-0')"
 
 
 def test_client_created_once_under_concurrency(monkeypatch):
-    import pyjwt_aws_kms.key as key_module
+    import boto3
 
     created = []
 
@@ -502,8 +501,8 @@ def test_client_created_once_under_concurrency(monkeypatch):
         created.append(object())
         return created[-1]
 
-    monkeypatch.setattr(key_module.boto3, "client", slow_client)
-    key = KMSKey("alias/x")
+    monkeypatch.setattr(boto3, "client", slow_client)
+    key = AwsKmsKey("alias/x")
     barrier = threading.Barrier(8)
     seen = []
 
