@@ -231,9 +231,13 @@ jobs:
         '
 
   publish:
-    if: false # Publishing disabled until the new package is approved
+    if: startsWith(github.ref, 'refs/tags/v') && github.repository == 'bitdull/pyjwt-kms'
     needs: [test, lowest-deps, core, functional, provider-extras]
     runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      contents: read
+      id-token: write
 
     steps:
       - uses: actions/checkout@v7
@@ -265,16 +269,7 @@ jobs:
           unzip -l dist/*.whl
 
       - name: Publish to PyPI
-        # Prevent forks from blindly trying this.
-        if: ${{ github.repository == 'bitdull/pyjwt-kms' }}
-        env:
-          UV_PUBLISH_TOKEN: ${{ secrets.PYPI_API_TOKEN }}
-        run: |
-          if [ -z "$UV_PUBLISH_TOKEN" ]; then
-            echo "❌ The PYPI_API_TOKEN secret is not set"
-            exit 1
-          fi
-          uv publish --trusted-publishing never
+        run: uv publish --trusted-publishing always
 
       - name: Create coverage badge
         # Prevent forks from blindly trying this. Skipped until a gist is configured.
